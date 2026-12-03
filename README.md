@@ -25,7 +25,9 @@ uses different hardware and is not the default target.
 
 The access point defaults to **WiCAN-ECU-Flasher**, password **wican-flasher**,
 HTTP **http://192.168.4.1**. Existing ESPRecovery NVS keys `wifi_config/ssid`
-and `wifi_config/password` override these defaults. The API is plain HTTP
+and `wifi_config/password` override these defaults. On first boot, missing WiFi
+keys are saved to NVS; a missing or empty SSID becomes `WiCAN-ECU-Flasher`
+(the configurable default). ESPRecovery shares these settings. The API is plain HTTP
 without application authentication; access is controlled by the WiFi network.
 
 ## ESPRecovery installation and updates
