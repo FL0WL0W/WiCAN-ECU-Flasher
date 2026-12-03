@@ -1,0 +1,3 @@
+[submodule "webapp/vendor/JavascriptUI"]
+	path = webapp/vendor/JavascriptUI
+	url = https://github.com/FL0WL0W/JavascriptUI.git

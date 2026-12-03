@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WiCAN ECU Flasher</title></head>
+<body>
+<main class="workspace">
+    <header class="masthead"><a class="brand" href="/" aria-label="WiCAN ECU Flasher home"><span class="brand-mark">W</span>WiCAN<span class="brand-sub">ECU FLASHER</span></a><span class="link-info">CAN · 500 kbit/s</span></header>
+    <section class="intro"><p class="eyebrow">FIRMWARE WORKSPACE</p><h1>A fresh start<br>for your ECU.</h1><p>Load a firmware image. Preserve your recovery data.<br>Flash only what changed, then verify every block.</p></section>
+    <section class="panel" aria-labelledby="flash-title">
+        <div class="panel-heading"><h2 id="flash-title">Flash firmware</h2><span id="phase" class="phase">Ready</span></div>
+        <div class="field"><label id="ecu-label">ECU type</label><div id="ecu-control"></div><p id="kernel-info" class="hint"></p></div>
+        <div class="field"><label for="firmware-file">Firmware image</label><div id="file-area" class="file-area"><span class="file-icon" aria-hidden="true">BIN</span><div class="file-details"><strong id="file-name">Choose a firmware image</strong><span id="file-size">Full 3 MiB binary · .bin</span></div><span id="browse-control"></span><input id="firmware-file" type="file" accept=".bin,application/octet-stream"></div><p id="file-validation" class="hint">Select a full E78 image to continue.</p></div>
+        <div class="flash-footer"><p>Keep the ECU powered until verification finishes.</p><span id="flash-control"></span></div>
+    </section>
+    <section id="progress-panel" class="panel progress-panel" hidden aria-labelledby="progress-title"><div class="panel-heading"><h2 id="progress-title">Flash progress</h2><span id="percent">0%</span></div><progress id="progress" max="1" value="0"></progress><p id="status" role="status" aria-live="polite"></p><ol id="steps" class="steps"><li data-step="loader">Load kernel</li><li data-step="backup">Save shadow block</li><li data-step="write">Flash changed blocks</li><li data-step="verify">Verify hashes</li></ol></section>
+    <section id="backup-panel" class="panel backup-panel" hidden aria-labelledby="backup-title"><div class="panel-heading"><h2 id="backup-title">Recovery backup</h2><span id="backup-state" class="phase">Captured</span></div><p id="backup-description"></p><div class="password-row"><div><span class="hint">Shadow password</span><code id="shadow-password"></code></div><span id="backup-control"></span></div><p class="hint">Saved in this browser before any flash block is erased. Download a copy to keep with your ECU.</p></section>
+    <footer class="page-footer"><span>WiCAN + ECUService</span><span>TX 0x7E0 · RX 0x7E8</span></footer>
+</main>
+</body>
+</html>

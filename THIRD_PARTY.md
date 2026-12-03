@@ -14,3 +14,19 @@
   (https://github.com/FL0WL0W/ESPRecovery).
 - WiCAN OBD/USB GPIO assignments verified against
   https://github.com/meatpiHQ/wican-fw/blob/main/main/hw_config.h .
+- JavascriptUI: https://github.com/FL0WL0W/JavascriptUI at
+  `ea21a32476b09b575b16585b6c560f9dc85942c2`, GPL-3.0, retained as a Git
+  submodule in `webapp/vendor/JavascriptUI`.
+- `webapp/build/ReleaseAssetPlugin.cjs` is copied from EFIGenieEditor
+  (https://github.com/FL0WL0W/EFIGenieEditor). The gzip configuration follows
+  that project's CompressionPlugin + Zopfli setup. npm dependency versions
+  and integrity values are recorded in `webapp/package-lock.json`.
+- Kernel binaries are downloaded at build time from the latest GitHub releases:
+  https://github.com/FL0WL0W/KernelMPC5566 and
+  https://github.com/FL0WL0W/KernelMPC5674F . Each emitted manifest records its
+  version, original release URL, byte size and SHA-256. GitHub asset digests
+  are verified when supplied by the release API.
+- E92 shadow layout: NXP MPC5674F reference manual and NXP's
+  [reference manual, section 8.5.2](https://www.nxp.com/docs/pcn_attachments/16708_MPC5674RM_Rev7.pdf#page=298)
+  identify the eight-byte serial password at `0x00FFFDD8`. The kernel exposes
+  Flash A shadow at `0x00FFC000`, so the password offset is `0x3DD8`.

@@ -2,16 +2,20 @@
 
 ESP-IDF firmware for the **MeatPi WiCAN OBD/USB (ESP32-C3)**. It exposes every
 public operation in the pinned ECUService `IECUService` and `UDS` interfaces over
-HTTP, and serves browser assets from MMROFS. No webpack UI is included yet.
+HTTP, and serves a webpack flashing application from MMROFS. The browser UI
+uses FL0WL0W/JavascriptUI and bundles the latest released E78 and E92 kernels.
 
 ## Build
 
 Requires ESP-IDF **5.5.x** (validated with 5.5.2), CMake **3.30+**, Python 3,
-Ninja, and Git. The first build needs internet access. ECUService and
+Ninja, Git, and **Node.js 22+ / npm**. Builds need internet access to resolve
+the latest kernel releases. ECUService and
 EmbeddedIOServices are fetched from GitHub using CMake FetchContent at pinned
 commits; no sibling project is required.
 
 ```sh
+git submodule update --init --recursive
+npm --prefix webapp ci
 . /path/to/esp-idf/export.sh
 idf.py build
 # Optional: change WiFi and GPIO settings under "WiCAN ECU Flasher"
@@ -19,6 +23,9 @@ idf.py menuconfig
 ```
 
 Outputs are `build/WiCAN-ECU-Flasher.bin` and `build/storage.bin` (MMROFS).
+The default build runs webpack, checks the latest release asset sizes/digests,
+gzips every emitted file, and packs only `webapp/distGZ` into MMROFS. For an
+API-only build with the placeholder page, use `idf.py -DFLASHER_BUILD_WEBAPP=OFF build`.
 The default target is ESP32-C3; GPIO defaults are CAN TX **0**, RX **3**, and
 transceiver standby **6** (active low), as in MeatPi's WiCAN firmware. WiCAN PRO
 uses different hardware and is not the default target.
@@ -266,27 +273,124 @@ curl --fail-with-body -sS -X POST "$BASE/api/close" \
   -H 'Content-Type: application/json' -d "{\"instanceId\":\"$ID\"}"
 ```
 
-## Browser assets
+## Browser application
 
-Put the future webpack output into `web/`, preserving paths such as
-`web/assets/app.js`. `idf.py build` generates `build/storage.bin`. It can also
-be generated independently:
+Open **http://192.168.4.1** after uploading `build/storage.bin`. Select E78 or
+E92, choose a full `.bin` image, and press **Flash firmware**. E78 requires
+exactly **3 MiB / 3,145,728 bytes**; E92 requires **4 MiB / 4,194,304 bytes**.
+The file is read locally and streamed to WiCAN as bounded API requests.
 
-```sh
-python3 tools/mkmmrofs.py web build/storage.bin --size 0x190000
-curl --fail-with-body http://192.168.4.1/
+The workflow is:
+
+1. Verify the bundled kernel's size and SHA-256, then open a 500 kbit/s session
+   with TX `0x7E0` / RX `0x7E8`.
+2. Call **ECU** `UnlockECU` and `EnableProgrammingMode`. If the programming
+   response times out during a bootloader reset, wait one second and proceed
+   provisionally: every following RAM write must acknowledge success.
+3. Load the kernel using **ECU `WriteMemory`**, in tail-first, descending
+   2042-byte chunks. Start it using **ECU `ExecuteMemory`**. No UDS calls are
+   made before the kernel's `0x99` ready response confirms successful execution.
+4. Read the full shadow block using an uncompressed UDS upload. Extract the
+   eight-byte serial boot password, display it, and persist both password and
+   full shadow data in browser storage. Backup persistence failure stops the
+   workflow before requesting the block map or erasing any flash.
+5. Request the flash block map, compare the complete image's hashes using the
+   kernel-specific ECC masks, and skip matching blocks.
+6. Queue erase and download for changed blocks, stream aligned chunks with
+   LZ4 support, and finish each transfer. Busy responses are retried within a
+   bounded deadline; a lost transfer acknowledgment may retry the same counter.
+   Blocks are written in descending address order, leaving entry blocks last.
+7. Read a fresh map and verify **every image block**. Close the session. The
+   completion message tells you to power-cycle the ECU; no reset is automatic.
+
+| ECU | Kernel load / entry | Shadow block | Password offset | Password address |
+| --- | --- | --- | --- | --- |
+| E78 | `0x40014000` | `0x00FFFC00`, 0x400 bytes | `0x1D8` | `0x00FFFDD8` |
+| E92 | `0x40010000` | Flash A `0x00FFC000`, 0x4000 bytes | `0x3DD8` | `0x00FFFDD8` |
+
+E92's location is documented in the [NXP MPC5674F reference manual, section
+8.5.2](https://www.nxp.com/docs/pcn_attachments/16708_MPC5674RM_Rev7.pdf#page=298).
+Shadow blocks are read for backup; they are outside the firmware image and
+are never erased or programmed by this workflow. Backups are stored under
+`WiCAN.ShadowBackups`; the password is also added to EFIGenieEditor's
+`ShadowPasswords` library. **Download backup** exports the full shadow block
+as hex, its password, target type, addresses, and timestamp in JSON. Backups
+remain available after reloading the page on the same browser origin.
+
+The current release manifests are generated in `webapp/dist/kernels/`. Each
+build resolves `/releases/latest` on KernelMPC5566 and KernelMPC5674F, validates
+its binary, and bundles the bytes and metadata. Flashing requires no internet
+connection. SHA-256 runs in JavaScript so it works on WiCAN's plain HTTP
+origin without requiring `crypto.subtle`.
+
+### JavaScript API client
+
+`webapp/src/api.js` exports `WiCANAPI` (also available as `window.WiCANAPI` in
+the application). Construction opens one session; await `ready` to use it:
+
+```js
+import WiCANAPI from './api.js'
+
+const api = new WiCANAPI({ type: 'E78', baudRate: 500000,
+    txId: 0x7E0, rxId: 0x7E8, baseURL: '' })
+try {
+    await api.ready
+    await api.ecu.UnlockECU()
+    // Once the kernel has been loaded and executed:
+    const { blocks } = await api.uds.GetFlashBlockMap()
+    console.log(blocks)
+} finally {
+    await api.Close()
+}
 ```
 
-`GET /` serves `index.html`; other paths serve matching MMROFS files. The
-handler checks URL decoding and traversal, sets content types, streams files
-in bounded chunks, and falls back to a `.gz` asset when accepted by the client.
-Updating `storage.bin` replaces the whole browser asset filesystem. The
-application mounts `storage` at `/mm`; it never formats it as SPIFFS.
+Every IECUService method is on `api.ecu`; every UDS method is on `api.uds`.
+Each accepts one object with the HTTP API's named parameters. `Uint8Array`,
+ArrayBuffer, and byte arrays are encoded as hex; response `payload` / `data`
+are decoded into `Uint8Array`. `BigInt` addresses/sizes are sent as strings.
+`ReadDataByIdentifier.identifiers` stays an integer array. `APIError` preserves
+HTTP status, ECU error code, UDS status and NRC. `ListInstances()`, `Open()`,
+`Close()` and `Recovery()` cover the remaining endpoints.
+
+Calls serialize per client. Closing waits for queued requests, and evicted IDs
+are reported without silently opening a replacement session mid-transfer.
+`UnlockECU()`, `EnableProgrammingMode()`, `WriteMemory(address, bytes)`, and
+`ExecuteMemory(address)` are positional conveniences for the ECU methods.
+
+### Web development and packaging
+
+```sh
+npm --prefix webapp ci
+npm --prefix webapp run build
+npm --prefix webapp test
+npm --prefix webapp run pack
+# Development server proxies /api to the connected WiCAN:
+npm --prefix webapp run dev
+# Optional alternate adapter address:
+WICAN_URL=http://192.168.4.1 npm --prefix webapp run dev
+```
+
+`webpack.config.cjs` follows EFIGenieEditor's `ReleaseAssetPlugin.cjs`,
+MiniCssExtractPlugin, Terser, and Zopfli compression setup. `webapp/dist` holds
+plain build artifacts for development; `webapp/distGZ` contains a `.gz`
+counterpart for **every** artifact, including both kernels and manifests.
+Production MMROFS contains only the gzip files. Browsers decompress them
+through HTTP `Content-Encoding`; command-line clients should use:
+
+```sh
+curl --compressed --fail-with-body http://192.168.4.1/
+```
+
+The server mounts `storage` at `/mm`, serves `/` as `index.html`, preserves
+asset paths, checks URL traversal and sets content types. Upload the generated
+`build/storage.bin` through ESPRecovery's raw partition endpoint as described
+above. Updating assets does not require rebuilding the ESP32 application.
 
 ## Verification
 
 ```sh
 idf.py build
+npm --prefix webapp test
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 cmake -S tests -B build-host -G Ninja
 cmake --build build-host
@@ -299,8 +403,11 @@ TWAI driver: FIFO eviction, failed opens, stale IDs, session baud restoration,
 TX/RX IDs, parameter validation, protocol status mapping, persistent transfer
 state, segmentation, flow control, block size, STmin, and sequence rollover.
 Python checks cover the MMROFS image format, API/curl coverage, partition layout,
-and generated flash metadata. Hardware flashing and ECU communication still
-require validation on a physical WiCAN and target ECU.
+and generated flash metadata. Browser tests cover JavascriptUI controls, image
+size validation and mobile layout. The JavaScript tests simulate complete E78
+and E92 workflows, sequencing, backup failures, skipped blocks and verification
+failures. Full firmware erase/program operations have not been run on hardware
+as part of the UI build; E92 hardware validation remains outstanding.
 
 See [THIRD_PARTY.md](THIRD_PARTY.md) for upstream revisions and provenance.
 This project is distributed under GPL-3.0; see [LICENSE](LICENSE).

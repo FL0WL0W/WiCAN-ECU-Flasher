@@ -1,0 +1,190 @@
+import { sha256 } from '@noble/hashes/sha2.js'
+import WiCANAPI, { APIError, toHex } from './api.js'
+import { validateImage } from './profiles.js'
+
+// Pure JavaScript SHA-256 also works on the WiCAN's plain HTTP origin, where
+// browsers do not expose crypto.subtle. Hashes match the kernels' ECC masking.
+export const hash = bytes => toHex(sha256(bytes))
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const hex = n => `0x${n.toString(16).toUpperCase().padStart(8, '0')}`
+const isTimeout = error => error instanceof APIError && error.timeout
+
+export function kernelWriteChunks(image, address) {
+    const size = 2042, count = Math.floor(image.length / size)
+    const offsets = image.length % size ? [count * size] : []
+    for (let i = count - 1; i >= 0; --i) offsets.push(i * size)
+    return offsets.map(offset => ({ address: address + offset, data: image.subarray(offset, offset + size) }))
+}
+export async function loadKernel(api, profile, kernel, report, wait = sleep) {
+    report('Unlocking ECU', 0.02)
+    await api.ecu.UnlockECU()
+    // Some firmware resets into its bootloader without transmitting the 0x50
+    // response. This bench-tested timeout is provisional until a RAM write ACKs.
+    report('Entering programming mode', 0.03)
+    try { await api.ecu.EnableProgrammingMode() }
+    catch (error) {
+        if (!isTimeout(error)) throw error
+        report('Waiting for bootloader after ECU reset', 0.03)
+        await wait(1000)
+    }
+    const chunks = kernelWriteChunks(kernel, profile.kernelAddress)
+    for (let i = 0; i < chunks.length; ++i) {
+        const { address, data } = chunks[i]
+        report(`Loading kernel ${i + 1}/${chunks.length}`, 0.04 + 0.07 * i / chunks.length)
+        await api.ecu.WriteMemory({ address, data })
+    }
+    report('Starting kernel', 0.12)
+    // ExecuteMemory returns success only after receiving the kernel's 0x99 ready.
+    await api.ecu.ExecuteMemory({ address: profile.kernelAddress })
+}
+
+export async function backupShadow(api, profile, { storage, onBackup = () => {}, now = () => new Date() } = {}) {
+    const { address, length, passwordOffset } = profile.shadow
+    const shadow = new Uint8Array(length)
+    let offset = 0, sequence = 1
+    await api.uds.RequestUpload({ address, size: length, dataFormatIdentifier: 0 })
+    try {
+        while (offset < length) {
+            const { payload } = await api.uds.TransferData({ blockSequenceCounter: sequence })
+            if (!(payload instanceof Uint8Array) || payload.length < 2 || payload[0] !== sequence || payload.length - 1 > length - offset)
+                throw new Error('Incomplete or invalid shadow block response; flashing stopped')
+            shadow.set(payload.subarray(1), offset)
+            offset += payload.length - 1
+            sequence = (sequence + 1) & 255
+        }
+        await api.uds.RequestTransferExit()
+    } catch (error) {
+        await api.uds.RequestTransferExit().catch(() => {})
+        throw error
+    }
+    const passwordBytes = shadow.subarray(passwordOffset, passwordOffset + 8)
+    if (passwordBytes.length !== 8 || offset !== length) throw new Error('Incomplete shadow password; flashing stopped')
+    const backup = { type: profile.type, address, length, passwordAddress: address + passwordOffset,
+        password: toHex(passwordBytes).toUpperCase(), shadow: toHex(shadow), savedAt: now().toISOString() }
+    // Reveal the recovery value even if persistence fails, but never erase until
+    // a durable backup can be written and read back successfully.
+    onBackup(backup)
+    if (!storage) throw new Error('Browser storage unavailable; shadow backup could not be saved')
+    const key = 'WiCAN.ShadowBackups'
+    try {
+        const backups = JSON.parse(storage.getItem(key) || '[]')
+        if (!Array.isArray(backups)) throw new Error('Invalid saved backup data')
+        if (!backups.some(b => b.type === backup.type && b.shadow === backup.shadow)) backups.push(backup)
+        const encoded = JSON.stringify(backups)
+        storage.setItem(key, encoded)
+        if (storage.getItem(key) !== encoded) throw new Error('Backup read-back failed')
+        // Match EFIGenieEditor's existing password library as well.
+        const passwords = JSON.parse(storage.getItem('ShadowPasswords') || '[]')
+        if (!Array.isArray(passwords)) throw new Error('Invalid password library')
+        if (!passwords.some(p => String(p).replace(/^0x/i, '').toUpperCase() === backup.password)) passwords.push(backup.password)
+        storage.setItem('ShadowPasswords', JSON.stringify(passwords))
+    } catch (cause) { throw new Error(`Shadow backup could not be saved; flashing stopped: ${cause.message}`) }
+    return backup
+}
+
+export function validateBlockMap(blocks, profile) {
+    if (!Array.isArray(blocks) || !blocks.length) throw new Error('Empty flash block map')
+    const sorted = [...blocks].sort((a, b) => a.address - b.address)
+    let end = 0
+    const ids = new Set()
+    for (const b of sorted) {
+        if (!Number.isInteger(b.id) || b.id < 0 || b.id > 255 || ids.has(b.id) || !Number.isInteger(b.address) ||
+            !Number.isInteger(b.length) || b.address !== end || b.length <= 0 || b.length % 8 ||
+            b.address + b.length > profile.imageSize || !/^[0-9a-f]{64}$/i.test(b.sha256))
+            throw new Error('Flash block map does not match the selected ECU image')
+        ids.add(b.id); end += b.length
+    }
+    if (end !== profile.imageSize) throw new Error('Flash block map does not cover the complete firmware image')
+    return sorted
+}
+export function planFlash(image, blocks, profile) {
+    return validateBlockMap(blocks, profile).map(block => {
+        const data = image.slice(block.address, block.address + block.length)
+        for (const [address, length] of profile.eccHoles) {
+            const start = Math.max(address, block.address), end = Math.min(address + length, block.address + block.length)
+            if (end > start) data.fill(255, start - block.address, end - block.address)
+        }
+        const sha = hash(data)
+        return { block, data, sha256: sha, changed: sha !== block.sha256.toLowerCase() }
+    })
+}
+
+async function busy(operation, { wait = sleep, now = Date.now, timeoutMs = 60000, retryTimeout = false } = {}) {
+    const deadline = now() + timeoutMs
+    let timeouts = 0
+    for (;;) {
+        try { return await operation() }
+        catch (error) {
+            const retry = error instanceof APIError && (error.negativeResponseCode === 0x21 ||
+                retryTimeout && error.timeout && ++timeouts <= 2)
+            if (!retry || now() >= deadline) throw error
+            await wait(25)
+        }
+    }
+}
+
+/** Full image flash. No UDS operations occur before ECU ExecuteMemory succeeds. */
+export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = globalThis.fetch,
+    apiFactory = options => new WiCANAPI(options), baseURL = '', storage = globalThis.localStorage,
+    onProgress = () => {}, onBackup = () => {}, wait = sleep }) {
+    const profile = validateImage(type, image)
+    onProgress({ message: 'Checking bundled kernel', progress: 0 })
+    const response = await fetchImpl(`${baseURL}/${kernelMetadata.path}`, { cache: 'no-store' })
+    if (!response.ok) throw new Error(`Unable to load bundled kernel: HTTP ${response.status}`)
+    const kernel = new Uint8Array(await response.arrayBuffer())
+    if (!kernel.length || kernel.length > profile.kernelMaxSize || kernel.length !== kernelMetadata.size || hash(kernel) !== kernelMetadata.sha256)
+        throw new Error('Bundled kernel size or SHA-256 check failed')
+    const api = apiFactory({ baseURL, type, baudRate: 500000, txId: 0x7E0, rxId: 0x7E8, fetchImpl })
+    const report = (message, progress) => onProgress({ message, progress })
+    let failure
+    try {
+        await api.ready
+        await loadKernel(api, profile, kernel, report, wait)
+        report('Reading and saving shadow block', 0.14)
+        const backup = await backupShadow(api, profile, { storage, onBackup })
+        report('Reading flash block hashes', 0.17)
+        const { blocks } = await api.uds.GetFlashBlockMap()
+        const plan = planFlash(image, blocks, profile)
+        const changed = plan.filter(b => b.changed)
+        // Keep the bootloader/entry blocks until last for full-image programming.
+        const writes = [...changed].sort((a, b) => b.block.address - a.block.address)
+        for (let i = 0; i < writes.length; ++i) {
+            const { block, data } = writes[i]
+            report(`Erasing block ${block.id} at ${hex(block.address)}`, 0.2 + 0.7 * i / writes.length)
+            const erased = await busy(() => api.uds.QueueEraseFlashBlock({ blockId: block.id }), { wait })
+            if (erased.payload.length !== 5 || erased.payload[3] !== block.id || erased.payload[4] > 2)
+                throw new Error(`Invalid erase response for block ${block.id}`)
+            await busy(() => api.uds.RequestDownload({ address: block.address, size: block.length, dataFormatIdentifier: 0x10 }), { wait })
+            const { value: maximum } = await api.uds.MaximumBlockLength()
+            if (!Number.isInteger(maximum) || maximum < 40 || maximum > 4095) throw new Error('Invalid kernel maximum block length')
+            // Leave room for service/counter, LZ4 decoded length and worst-case
+            // incompressible-block overhead. Flash writes remain 8-byte aligned.
+            const chunkSize = Math.min(4000, Math.floor((maximum - 32) / 8) * 8)
+            let sequence = 1
+            for (let offset = 0; offset < data.length; offset += chunkSize) {
+                const chunk = data.subarray(offset, offset + chunkSize)
+                const result = await busy(() => api.uds.TransferData({ blockSequenceCounter: sequence, data: chunk }), { wait, retryTimeout: true })
+                if (result.payload[0] !== sequence) throw new Error('Transfer acknowledgment sequence mismatch')
+                sequence = (sequence + 1) & 255
+                report(`Writing block ${block.id} · ${Math.min(offset + chunkSize, data.length).toLocaleString()} / ${data.length.toLocaleString()} bytes`,
+                    0.2 + 0.7 * (i + Math.min(offset + chunkSize, data.length) / data.length) / writes.length)
+            }
+            await busy(() => api.uds.RequestTransferExit(), { wait, retryTimeout: true })
+        }
+        report('Verifying firmware hashes', 0.92)
+        const verified = validateBlockMap((await api.uds.GetFlashBlockMap()).blocks, profile)
+        for (const expected of plan) {
+            const actual = verified.find(b => b.id === expected.block.id)
+            if (!actual || actual.address !== expected.block.address || actual.length !== expected.block.length || actual.sha256.toLowerCase() !== expected.sha256)
+                throw new Error(`Verification failed for block ${expected.block.id}`)
+        }
+        report(changed.length ? 'Flash verified. Power-cycle the ECU to start the firmware.' : 'Firmware already matches. Power-cycle the ECU to start it.', 1)
+        return { writtenBlocks: changed.length, skippedBlocks: plan.length - changed.length, backup }
+    } catch (error) { failure = error; throw error }
+    finally {
+        try { await api.Close() }
+        catch (error) {
+            if (!failure) report(`Firmware verified, but session cleanup failed: ${error.message}`, 1)
+        }
+    }
+}
