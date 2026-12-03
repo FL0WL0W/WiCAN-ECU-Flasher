@@ -47,7 +47,8 @@ void CANBus::select(uint32_t baud) {
     twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(gpio_num_t(CONFIG_FLASHER_CAN_TX),
                                         gpio_num_t(CONFIG_FLASHER_CAN_RX), TWAI_MODE_NORMAL);
     g.rx_queue_len = 128;
-    g.tx_queue_len = 8;
+    g.tx_queue_len = 32;
+    g.alerts_enabled = TWAI_ALERT_TX_IDLE | TWAI_ALERT_BUS_OFF;
     twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
     check(twai_driver_install(&g, &t, &f));
     auto err = twai_start();
@@ -61,14 +62,17 @@ void CANBus::select(uint32_t baud) {
     }
 }
 void CANBus::clear() { check(twai_clear_receive_queue()); }
-void CANBus::send(uint32_t id, bool extended, const uint8_t *data, size_t length) {
+void CANBus::send(uint32_t id, bool extended, const uint8_t *data, size_t length, bool wait) {
     twai_message_t message{};
     message.identifier = id;
     message.extd = extended;
     message.data_length_code = length;
     memcpy(message.data, data, length);
     check(twai_transmit(&message, pdMS_TO_TICKS(250)));
-    // Complete physical transmission before reusing the bus or switching baud.
+    if (wait) flush();
+}
+void CANBus::flush() {
+    // Wait once per ISO-TP message/block, using the TX-idle interrupt.
     const int64_t deadline = esp_timer_get_time() + 250000;
     for (;;) {
         twai_status_info_t status{};
@@ -76,7 +80,9 @@ void CANBus::send(uint32_t id, bool extended, const uint8_t *data, size_t length
         if (status.state != TWAI_STATE_RUNNING) throw std::runtime_error("CAN bus off");
         if (!status.msgs_to_tx) break;
         if (esp_timer_get_time() >= deadline) throw std::runtime_error("CAN transmit timeout (no ACK)");
-        vTaskDelay(1);
+        uint32_t alerts = 0;
+        const auto err = twai_read_alerts(&alerts, pdMS_TO_TICKS(250));
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) check(err);
     }
 }
 bool CANBus::receive(twai_message_t &message, uint32_t waitMs) {
@@ -88,7 +94,7 @@ bool CANBus::receive(twai_message_t &message, uint32_t waitMs) {
 void CANTransport::reset() {
     incoming_.clear(); expected_ = 0; next_ = 1; receiveDeadline_ = 0;
 }
-void CANTransport::send(const uint8_t *data, size_t length) { bus_.send(tx_, extended_, data, length); }
+void CANTransport::send(const uint8_t *data, size_t length, bool wait) { bus_.send(tx_, extended_, data, length, wait); }
 void CANTransport::frame(const twai_message_t &m) {
     if (m.rtr || m.extd != extended_ || m.identifier != rx_ || !m.data_length_code) return;
     const auto *d = m.data;
@@ -166,14 +172,18 @@ void CANTransport::sendImpl(const void *data, size_t length) {
             }
             needFlow = false;
         }
+        if (separationUs) bus_.flush();
         if (separationUs >= 1000) vTaskDelay(pdMS_TO_TICKS((separationUs + 999) / 1000));
         else if (separationUs) esp_rom_delay_us(separationUs);
         const size_t count = std::min(size_t(7), length - offset);
         d[0] = 0x20 | sequence;
         memcpy(d + 1, bytes + offset, count);
-        send(d, count + 1);
+        // At STmin=0, keep the hardware queue full instead of waiting one RTOS
+        // tick after every consecutive frame. Drain at FC boundaries/end only.
+        send(d, count + 1, false);
         offset += count; sequence = (sequence + 1) & 15;
         needFlow = blockSize && ++blockCount >= blockSize;
+        if (needFlow || offset == length) bus_.flush();
     }
 }
 

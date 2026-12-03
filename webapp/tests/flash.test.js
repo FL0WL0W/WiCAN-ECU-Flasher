@@ -15,13 +15,24 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
     const current = image.slice(); if (!matches) { current[0] ^= 1; current[0x20000] ^= 1 }
     const shadow = new Uint8Array(profile.shadow.length).fill(0xA5)
     shadow.set([1, 2, 3, 4, 5, 6, 7, 8], profile.shadow.passwordOffset)
-    let mode, readOffset = 0, writeOffset, maps = 0, hasBackup = false, transferCount = 0
-    let busySent = false
-    const regions = [{ id: 0, address: 0, length: 0x20000 }, { id: 1, address: 0x20000, length: image.length - 0x20000 }]
+    let mode, readOffset = 0, maps = 0, hasBackup = false, transferCount = 0
+    const regions = Array.from({ length: image.length / 0x20000 }, (_, id) => ({ id, address: id * 0x20000, length: 0x20000 }))
     const blockMap = () => regions.map(block => ({ ...block, sha256: hash(planFlashBytes(current, block, profile)) }))
     const api = {
         ready: Promise.resolve(),
         Close: async () => { events.push('close') },
+        FlashBlock: async ({ blockId, address, data }) => {
+            assert.ok(hasBackup)
+            assert.equal(events.filter(e => e === 'map').length, 1)
+            const block = regions.find(b => b.id === blockId)
+            assert.equal(address, block.address); assert.equal(data.length, block.length)
+            events.push(['erase', blockId]); events.push(['binary-stream', blockId, data.length])
+            current.fill(255, address, address + data.length)
+            current.set(data, address)
+            const transfers = Math.ceil(data.length / 4000)
+            transferCount += transfers
+            return { bytes: data.length, transfers, durationMs: 10, compressed: true }
+        },
         ecu: {
             UnlockECU: async () => { events.push('unlock') },
             EnableProgrammingMode: async () => { events.push('program'); if (programmingTimeout) throw new APIError('timeout', { errorCode: 2, httpStatus: 504 }) },
@@ -39,9 +50,7 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
                     const bytes = shadow.subarray(readOffset, readOffset + 1000); readOffset += bytes.length
                     return { payload: Uint8Array.from([corruptShadow ? 0 : blockSequenceCounter, ...bytes]) }
                 }
-                if (!busySent) { busySent = true; throw new APIError('busy', { negativeResponseCode: 0x21 }) }
-                current.set(data, writeOffset); writeOffset += data.length; transferCount++
-                return { payload: new Uint8Array([blockSequenceCounter]) }
+                throw new Error('Browser must stream complete blocks, not per-chunk TransferData')
             },
             RequestTransferExit: async () => { events.push(mode === 'upload' ? 'shadow-exit' : 'transfer-exit'); mode = null; return {} },
             GetFlashBlockMap: async () => {
@@ -50,14 +59,9 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
                 if (badVerification && maps > 1) blocks[0].sha256 = '0'.repeat(64)
                 return { blocks }
             },
-            QueueEraseFlashBlock: async ({ blockId }) => {
-                assert.ok(hasBackup); events.push(['erase', blockId])
-                const block = regions.find(b => b.id === blockId)
-                current.fill(255, block.address, block.address + block.length)
-                return { payload: new Uint8Array([1, 255, 1, blockId, 0]) }
-            },
-            RequestDownload: async ({ address }) => { events.push(['download', address]); mode = 'download'; writeOffset = address },
-            MaximumBlockLength: async () => ({ value: 4095 })
+            QueueEraseFlashBlock: async () => { throw new Error('Erase belongs to the device stream') },
+            RequestDownload: async () => { throw new Error('Download belongs to the device stream') }
+
         }
     }
     return { api, events, image, profile, onBackup(backup) { hasBackup = true; events.push('backup'); assert.equal(backup.password, '0102030405060708') }, get transfers() { return transferCount } }
@@ -78,7 +82,8 @@ for (const type of ['E78', 'E92']) test(`${type}: full workflow backs up shadow 
     assert.ok(d.events.indexOf('backup') < d.events.indexOf('map'))
     assert.deepEqual(d.events.filter(e => Array.isArray(e) && e[0] === 'erase'), [['erase', 1], ['erase', 0]])
     assert.equal(d.events.at(-1), 'close')
-    assert.ok(d.transfers > 256) // sequence counter rollover exercised
+    assert.equal(d.events.filter(e => Array.isArray(e) && e[0] === 'binary-stream').length, 2)
+    assert.ok(d.transfers > 0) // Native stream tests exercise counter rollover/backpressure
     assert.equal(JSON.parse(saved.getItem('ShadowPasswords'))[0], '0102030405060708')
 })
 test('invalid images and corrupt kernel stop before opening a session', async () => {
@@ -119,7 +124,7 @@ test('matching hashes skip erase and programming and still verify', async () => 
     const result = await flashFirmware({ type: 'E92', image: d.image, kernelMetadata: metadata, fetchImpl: kernelFetch,
         apiFactory: () => d.api, storage: storage(), onBackup: d.onBackup, wait: async () => {} })
     assert.equal(result.writtenBlocks, 0)
-    assert.equal(result.skippedBlocks, 2)
+    assert.equal(result.skippedBlocks, d.image.length / 0x20000)
     assert.equal(d.events.some(e => Array.isArray(e) && e[0] === 'erase'), false)
     assert.equal(d.events.filter(e => e === 'map').length, 2)
 })

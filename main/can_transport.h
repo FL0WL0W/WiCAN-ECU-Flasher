@@ -11,7 +11,8 @@ public:
     void select(uint32_t baud);
     void stop();
     void clear();
-    void send(uint32_t id, bool extended, const uint8_t *data, size_t length);
+    void send(uint32_t id, bool extended, const uint8_t *data, size_t length, bool wait = true);
+    void flush();
     bool receive(twai_message_t &frame, uint32_t waitMs);
     uint32_t baud() const { return baud_; }
     static bool supported(uint32_t baud);
@@ -31,7 +32,7 @@ private:
     void sendImpl(const void *data, size_t length);
     void delayImpl(uint32_t ms);
     void frame(const twai_message_t &message);
-    void send(const uint8_t *data, size_t length);
+    void send(const uint8_t *data, size_t length, bool wait = true);
     CANBus &bus_;
     uint32_t rx_, tx_;
     bool extended_;

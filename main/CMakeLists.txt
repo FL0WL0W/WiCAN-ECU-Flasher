@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.cpp" "api.cpp" "can_transport.cpp"
+idf_component_register(SRCS "main.cpp" "api.cpp" "can_transport.cpp" "flash_stream.cpp"
     INCLUDE_DIRS "."
     PRIV_REQUIRES esp_http_server esp_wifi esp_netif esp_event nvs_flash
                   esp_driver_gpio driver esp_timer app_update json MMROFS)

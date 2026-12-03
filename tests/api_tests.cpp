@@ -1,11 +1,13 @@
 #include "../main/api.cpp"
 #include <iostream>
+#include "LZ4.h"
 #include <functional>
 
 namespace fake {
 int64_t now=0;
 uint32_t rate=0, counter=0;
-unsigned installs=0;
+unsigned installs=0, pendingTx=0, idleWaits=0;
+bool queuedTx=false;
 bool running=false, failInstall=false, respond=true, negative=false;
 std::deque<twai_message_t> rx;
 std::vector<twai_message_t> tx;
@@ -26,9 +28,10 @@ int twai_driver_install(const twai_general_config_t*,const twai_timing_config_t*
     if(fake::failInstall)return -1; fake::rate=t->baud; ++fake::installs; return 0;
 }
 int twai_start() { fake::running=true; return 0; }
-int twai_get_status_info(twai_status_info_t*s) { s->state=fake::running?TWAI_STATE_RUNNING:0; s->msgs_to_tx=0; return 0; }
+int twai_get_status_info(twai_status_info_t*s) { s->state=fake::running?TWAI_STATE_RUNNING:0; s->msgs_to_tx=fake::pendingTx; return 0; }
 int twai_clear_receive_queue() { fake::rx.clear(); return 0; }
 int twai_transmit(const twai_message_t*m,unsigned) {
+    if(fake::queuedTx)++fake::pendingTx;
     fake::tx.push_back(*m); fake::times.push_back(fake::now);
     if(fake::onTransmit)fake::onTransmit(*m);
     else if(fake::respond && (m->data[0]>>4)==0) {
@@ -37,6 +40,10 @@ int twai_transmit(const twai_message_t*m,unsigned) {
     }
     return 0;
 }
+int twai_read_alerts(uint32_t *alerts,unsigned) {
+    ++fake::idleWaits; fake::now += fake::pendingTx * 200; fake::pendingTx=0;
+    *alerts=TWAI_ALERT_TX_IDLE; return 0;
+}
 int twai_receive(twai_message_t*m,unsigned wait) {
     if(fake::rx.empty()) { vTaskDelay(wait); return ESP_ERR_TIMEOUT; }
     *m=fake::rx.front(); fake::rx.pop_front(); return 0;
@@ -44,6 +51,10 @@ int twai_receive(twai_message_t*m,unsigned wait) {
 httpd_req_t request(const std::string &uri,const std::string &data="{}",int method=HTTP_POST) {
     httpd_req_t r{uri.c_str(),method,data.size(),data};
     handler(&r); return r;
+}
+httpd_req_t binaryRequestTest(const std::string &uri,const std::string &data) {
+    httpd_req_t r{uri.c_str(),HTTP_POST,data.size(),data};
+    r.contentType="application/octet-stream"; r.receiveCap=3; handler(&r); return r;
 }
 JSON response(const httpd_req_t&r) { return JSON(cJSON_Parse(r.output.c_str()),cJSON_Delete); }
 std::string opened(uint32_t rate=500000) {
@@ -123,6 +134,56 @@ int main() {
     compression=response(call(transferId,"uds/UsesLZ4Compression"));
     assert(cJSON_IsFalse(cJSON_GetObjectItem(compression.get(),"value")));
     fake::onTransmit={};
+    auto binaryPrefix="/api/instances/"+transferId;
+    auto raw=binaryRequestTest(binaryPrefix+"/ecu/WriteMemory?address=0x40014000", std::string(1,char(0xff)));
+    assert(raw.status=="200 OK");
+    assert(fake::tx.back().data[1]==0x36 && fake::tx.back().data[7]==0xff);
+    raw=binaryRequestTest(binaryPrefix+"/uds/TransferData?blockSequenceCounter=7", std::string(1,char(0xa5)));
+    assert(raw.status=="200 OK");
+    assert(fake::tx.back().data[1]==0x36 && fake::tx.back().data[2]==7 && fake::tx.back().data[3]==0xa5);
+    auto sent=fake::tx.size();
+    assert(binaryRequestTest(binaryPrefix+"/ecu/WriteMemory?address=0&length=2", "x").status=="400 Bad Request");
+    assert(binaryRequestTest(binaryPrefix+"/ecu/WriteMemory?address=0", std::string(4001,'x')).status=="413 Payload Too Large");
+    assert(binaryRequestTest(binaryPrefix+"/uds/TransferData?blockSequenceCounter=256", "x").status=="400 Bad Request");
+    assert(binaryRequestTest(binaryPrefix+"/flash/block?blockId=0&address=0&length=16", std::string(16,'x')).status=="409 Conflict");
+    assert(binaryRequestTest(binaryPrefix+"/flash/block?blockId=0&address=0&length=16", "x").status=="400 Bad Request");
+    assert(fake::tx.size()==sent); // Validation must precede any erase or transmission.
+    auto streamingSession=std::find_if(instances.begin(),instances.end(),[&](const auto &s){return s->id==transferId;});
+    UDSFlashBlock testBlock{}; testBlock.id=0; testBlock.address=0; testBlock.length=8;
+    (*streamingSession)->flashBlocks.push_back(testBlock);
+    std::vector<uint8_t> assembled;
+    size_t expected=0;
+    auto answer=[&](const std::vector<uint8_t>&p) {
+        if(p[0]==0x31)fake::enqueue({6,0x71,1,0xff,1,0,0});
+        else if(p[0]==0x34)fake::enqueue({4,0x74,0x20,0x0f,0xff});
+        else if(p[0]==0x36) {
+            uint8_t decoded[8]{};
+            assert(p.size()>=4 && p[2]==0 && p[3]==8);
+            assert(Kernel::DecodeLZ4Block(p.data()+4,p.size()-4,decoded,8)==Kernel::LZ4DecodeResult::Success);
+            assert(std::all_of(decoded,decoded+8,[](uint8_t c){return c==0xa5;}));
+            fake::enqueue({2,0x76,p[1]});
+        } else if(p[0]==0x37)fake::enqueue({1,0x77});
+        else assert(false);
+    };
+    fake::onTransmit=[&](const twai_message_t&m) {
+        auto type=m.data[0]>>4;
+        if(type==0)answer(std::vector<uint8_t>(m.data+1,m.data+1+(m.data[0]&15)));
+        else if(type==1) {
+            expected=((m.data[0]&15)<<8)|m.data[1];
+            assembled.assign(m.data+2,m.data+8); fake::enqueue({0x30,0,0});
+        } else if(type==2) {
+            auto count=std::min(size_t(m.data_length_code-1),expected-assembled.size());
+            assembled.insert(assembled.end(),m.data+1,m.data+1+count);
+            if(assembled.size()==expected)answer(assembled);
+        }
+    };
+    auto streamed=binaryRequestTest(binaryPrefix+"/flash/block?blockId=0&address=0&length=8",std::string(8,char(0xa5)));
+    assert(streamed.status=="200 OK");
+    auto streamedJson=response(streamed);
+    assert(cJSON_GetObjectItem(streamedJson.get(),"bytes")->valueint==8);
+    assert(cJSON_GetObjectItem(streamedJson.get(),"transfers")->valueint==1);
+    assert(cJSON_IsTrue(cJSON_GetObjectItem(streamedJson.get(),"compressed")));
+    fake::onTransmit={};
     second=transferId;
     assert(request("/api/close","{\"instanceId\":\""+second+"\"}").status=="200 OK");
     assert(call(second,"uds/TesterPresent").status=="404 Not Found");
@@ -150,6 +211,13 @@ int main() {
         assert(fake::tx[i].data[0]==(0x20|(i&15)));
         assert(fake::times[i]-fake::times[i-1]>=2000);
     }
+    // With zero STmin, consecutive frames are queued as a burst. Only the
+    // first frame and the completed burst wait for hardware TX-idle.
+    fake::queuedTx=true; fake::idleWaits=0; fake::tx.clear(); fake::rx.clear();
+    fake::onTransmit=[](const twai_message_t&m){ if((m.data[0]>>4)==1)fake::enqueue({0x30,0,0}); };
+    t.Send(data.data(),data.size());
+    assert(t.failure.empty() && fake::tx.size()==21 && fake::idleWaits==2);
+    fake::queuedTx=false;
     fake::onTransmit={}; fake::rx.clear();
     t.Send(data.data(),data.size()); assert(!t.failure.empty());
     b.stop(); std::cout<<"API lifecycle, baud switching, validation, and ISO-TP checks passed\n";

@@ -1,5 +1,7 @@
 #include "api.h"
 #include "can_transport.h"
+#include "flash_stream.h"
+#include "esp_timer.h"
 #include "ECUService_E38.h"
 #include "ECUService_E78.h"
 #include "ECUService_E92.h"
@@ -17,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <deque>
 #include <memory>
 #include <stdexcept>
@@ -48,6 +51,51 @@ JSON body(httpd_req_t *req) {
     JSON json(cJSON_ParseWithLengthOpts(text.c_str(), text.size() + 1, &end, true), cJSON_Delete);
     if (!json || !cJSON_IsObject(json.get())) bad("expected a JSON object");
     return json;
+}
+bool binaryRequest(httpd_req_t *req) {
+    char contentType[80]{};
+    if (httpd_req_get_hdr_value_str(req, "Content-Type", contentType, sizeof(contentType)) != ESP_OK) return false;
+    constexpr size_t n = sizeof("application/octet-stream") - 1;
+    return strncasecmp(contentType, "application/octet-stream", n) == 0 &&
+        (contentType[n] == 0 || contentType[n] == ';');
+}
+JSON queryParameters(httpd_req_t *req) {
+    auto json = object();
+    std::string uri(req->uri);
+    auto question = uri.find('?');
+    if (question == std::string::npos) return json;
+    size_t start = question + 1;
+    while (start < uri.size()) {
+        auto end = uri.find('&', start);
+        auto token = uri.substr(start, end == std::string::npos ? end : end - start);
+        auto equals = token.find('=');
+        if (equals == std::string::npos || equals == 0) bad("invalid binary request metadata");
+        auto key = token.substr(0, equals), value = token.substr(equals + 1);
+        // Only numeric fields are accepted here; decimal and literal 0x values
+        // need no URL decoding. Reject duplicate keys rather than guessing.
+        if (key != "address" && key != "length" && key != "blockId" && key != "blockSequenceCounter")
+            bad("unknown binary request parameter");
+        if (cJSON_HasObjectItem(json.get(), key.c_str())) bad("duplicate binary request parameter");
+        cJSON_AddStringToObject(json.get(), key.c_str(), value.c_str());
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return json;
+}
+void readBinary(httpd_req_t *req, uint8_t *data, size_t count) {
+    size_t done = 0;
+    while (done < count) {
+        int n = httpd_req_recv(req, reinterpret_cast<char *>(data + done), count - done);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) throw APIError("408 Request Timeout", "binary upload timed out");
+        if (n <= 0) bad("incomplete binary upload");
+        done += n;
+    }
+}
+std::vector<uint8_t> binaryChunk(httpd_req_t *req) {
+    if (req->content_len > maxBytes) throw APIError("413 Payload Too Large", "binary chunk exceeds 4000 bytes");
+    std::vector<uint8_t> data(req->content_len);
+    readBinary(req, data.data(), data.size());
+    return data;
 }
 std::string hex(const uint8_t *data, size_t size) {
     static const char digits[] = "0123456789abcdef";
@@ -133,6 +181,7 @@ struct Instance {
     CANTransport transport;
     std::unique_ptr<IECUService> ecu;
     UDS uds;
+    std::vector<UDSFlashBlock> flashBlocks;
     Instance(std::string id, std::string type, uint32_t baud, uint32_t rx, uint32_t tx,
              bool extended, uint32_t timeout, uint32_t pending)
         : id(id), type(type), baud(baud), rx(rx), tx(tx), extended(extended),
@@ -270,6 +319,8 @@ UDSResponse callUDS(Instance &s, const std::string &method, const Args &a, cJSON
     if (method == "GetFlashBlockMap") {
         std::vector<UDSFlashBlock> blocks;
         auto result = uds.GetFlashBlockMap(blocks);
+        if (result.Ok()) s.flashBlocks = blocks;
+        else s.flashBlocks.clear();
         auto *array = cJSON_AddArrayToObject(out, "blocks");
         if (result.Ok()) for (const auto &block : blocks) {
             auto item = object();
@@ -378,7 +429,8 @@ esp_err_t handle(httpd_req_t *req) {
         auto result = reply(req, out.get());
         vTaskDelay(pdMS_TO_TICKS(200)); esp_restart(); return result;
     }
-    auto json = body(req); Args a{json.get()};
+    const bool binary = binaryRequest(req);
+    auto json = binary ? queryParameters(req) : body(req); Args a{json.get()};
     if (uri == "/api/open") {
         auto type = a.string("type");
         auto baud = a.u32("baudRate");
@@ -424,7 +476,7 @@ esp_err_t handle(httpd_req_t *req) {
     auto rest = uri.substr(slash + 1); slash = rest.find('/');
     if (slash == std::string::npos) throw APIError("404 Not Found", "expected ecu/Function or uds/Function");
     auto family = rest.substr(0, slash), method = rest.substr(slash + 1);
-    if (family != "ecu" && family != "uds") throw APIError("404 Not Found", "unknown service family");
+    if (family != "ecu" && family != "uds" && !(family == "flash" && method == "block")) throw APIError("404 Not Found", "unknown service family");
     auto &s = **it;
     bus.select(s.baud);
     bus.clear();
@@ -432,12 +484,62 @@ esp_err_t handle(httpd_req_t *req) {
     auto out = object(); cJSON_AddStringToObject(out.get(), "instanceId", s.id.c_str());
     const char *status;
     try {
-        if (family == "ecu") {
-            auto code = callECU(s, method, a, out.get());
+        if (family == "flash") {
+            if (!binary) throw APIError("415 Unsupported Media Type", "flash block requires application/octet-stream");
+            auto blockId = a.u8("blockId");
+            auto address = a.u32("address");
+            auto length = a.u32("length");
+            if (!length || length > 0x100000 || length % 8 || req->content_len != length)
+                bad("binary body must equal a complete aligned flash block, at most 1 MiB");
+            if (s.type != "E78" && s.type != "E92") bad("block streaming requires E78 or E92");
+            auto limit = s.type == "E78" ? 0x300000u : 0x400000u;
+            if (uint64_t(address) + length > limit) bad("flash block outside ECU firmware address space");
+            auto block = std::find_if(s.flashBlocks.begin(), s.flashBlocks.end(), [&](const auto &b) {
+                return b.id == blockId && b.address == address && b.length == length;
+            });
+            if (block == s.flashBlocks.end()) throw APIError("409 Conflict", "request the flash block map before uploading a matching block");
+            const auto started = esp_timer_get_time();
+            auto result = flashStream(s.uds, s.transport, {blockId, address, length},
+                [&](uint8_t *data, size_t count) { readBinary(req, data, count); },
+                [&](uint32_t ms) { s.transport.delay(ms); },
+                [] { return esp_timer_get_time(); },
+                [&] { if (!s.transport.failure.empty()) throw APIError("502 Bad Gateway", s.transport.failure); });
+            cJSON_AddBoolToObject(out.get(), "ok", result.response.Ok());
+            cJSON_AddStringToObject(out.get(), "status", udsName(result.response.status));
+            cJSON_AddNumberToObject(out.get(), "negativeResponseCode", result.response.negativeResponseCode);
+            cJSON_AddStringToObject(out.get(), "stage", result.stage.c_str());
+            cJSON_AddNumberToObject(out.get(), "bytes", result.bytes);
+            cJSON_AddNumberToObject(out.get(), "transfers", result.transfers);
+            cJSON_AddNumberToObject(out.get(), "retries", result.retries);
+            cJSON_AddBoolToObject(out.get(), "compressed", result.compressed);
+            cJSON_AddBoolToObject(out.get(), "eraseCompleted", result.eraseCompleted);
+            cJSON_AddNumberToObject(out.get(), "durationMs", (esp_timer_get_time() - started) / 1000.0);
+            if (!result.response.Ok()) {
+                httpd_resp_set_hdr(req, "Connection", "close");
+                reply(req, out.get(), udsStatus(result.response.status));
+                return ESP_FAIL; // An early failure may leave unread upload bytes.
+            }
+            return reply(req, out.get());
+        } else if (family == "ecu") {
+            ECUServiceErrorCode code;
+            if (binary) {
+                if (method != "WriteMemory") throw APIError("415 Unsupported Media Type", "binary ECU requests require WriteMemory");
+                auto address = a.u32("address");
+                if (!req->content_len || uint64_t(address) + req->content_len > (uint64_t(1) << 32)) bad("invalid binary write range");
+                if (a.get("length") && a.u32("length") != req->content_len) bad("binary write length mismatch");
+                auto data = binaryChunk(req);
+                code = s.ecu->WriteMemory(address, data.data(), data.size());
+            } else code = callECU(s, method, a, out.get());
             cJSON_AddBoolToObject(out.get(), "ok", code == ECU_SERVICE_ERROR_NONE);
             cJSON_AddNumberToObject(out.get(), "errorCode", code); status = ecuStatus(code);
         } else {
-            auto result = callUDS(s, method, a, out.get());
+            UDSResponse result;
+            if (binary) {
+                if (method != "TransferData") throw APIError("415 Unsupported Media Type", "binary UDS requests require TransferData");
+                auto sequence = a.u8("blockSequenceCounter");
+                auto data = binaryChunk(req);
+                result = s.uds.TransferData(sequence, data.data(), data.size());
+            } else result = callUDS(s, method, a, out.get());
             cJSON_AddBoolToObject(out.get(), "ok", result.Ok());
             cJSON_AddStringToObject(out.get(), "status", udsName(result.status));
             cJSON_AddNumberToObject(out.get(), "negativeResponseCode", result.negativeResponseCode);

@@ -8,7 +8,7 @@ function mockFetch() {
     const calls = []
     let fail = null
     const fetchImpl = async (path, options) => {
-        calls.push({ path, ...options, params: options.body && JSON.parse(options.body) })
+        calls.push({ path, ...options, params: options.body && options.headers?.['Content-Type'] === 'application/json' ? JSON.parse(options.body) : undefined })
         if (path.endsWith('/api/open')) return response({ instanceId: 'session-123' }, 201)
         if (path.endsWith('/api/instances')) return response({ instances: [] })
         if (fail) return response(fail.body, fail.status)
@@ -23,8 +23,9 @@ test('constructor opens configured session; calls encode binary and close in ord
     assert.equal(mock.calls.length, 1)
     assert.deepEqual(mock.calls[0].params, { type: 'E92', baudRate: 250000, txId: 0x700, rxId: 0x708, extended: false, responseTimeoutMs: 1000, responsePendingTimeoutMs: 10000 })
     const result = await api.WriteMemory(0x40010000, new Uint8Array([0, 255, 128]))
-    assert.equal(mock.calls[1].path, '/api/instances/session-123/ecu/WriteMemory')
-    assert.equal(mock.calls[1].params.data, '00ff80')
+    assert.equal(mock.calls[1].path, '/api/instances/session-123/ecu/WriteMemory?address=1073807360')
+    assert.equal(mock.calls[1].headers['Content-Type'], 'application/octet-stream')
+    assert.deepEqual(mock.calls[1].body, new Uint8Array([0,255,128]))
     assert.deepEqual(result.payload, new Uint8Array([1, 2]))
     await api.uds.ReadDataByIdentifier({ identifiers: new Uint16Array([0xF190]) })
     assert.deepEqual(mock.calls.at(-1).params.identifiers, [0xF190])
@@ -74,4 +75,23 @@ test('fetch receives the global receiver for browser-native methods', async () =
     await api.ListInstances()
     await api.Close()
     assert.equal(receivers.length, 3)
+})
+
+test('raw TransferData and complete block streaming avoid hex/JSON bodies', async () => {
+    const mock = mockFetch(), api = new WiCANAPI({ fetchImpl: mock.fetchImpl })
+    await api.ready
+    await api.uds.TransferData({ blockSequenceCounter: 7, data: new Uint8Array([0,128,255]) })
+    assert.match(mock.calls.at(-1).path, /TransferData\?blockSequenceCounter=7$/)
+    assert.equal(mock.calls.at(-1).headers['Content-Type'], 'application/octet-stream')
+    assert.deepEqual(mock.calls.at(-1).body, new Uint8Array([0,128,255]))
+    const block = new Uint8Array(0x20000).fill(0xa5)
+    await api.FlashBlock({ blockId: 6, address: 0x40000, data: block })
+    assert.match(mock.calls.at(-1).path, /flash\/block\?blockId=6&address=262144&length=131072$/)
+    assert.equal(mock.calls.at(-1).body, block)
+    const count = mock.calls.length
+    mock.setFail({ status: 504, body: { ok: false, status: 'Timeout' } })
+    await assert.rejects(api.FlashBlock({ blockId: 6, address: 0x40000, data: block }))
+    assert.equal(mock.calls.length, count+1) // never replay an entire erase/program stream
+    mock.setFail(null)
+    await api.Close()
 })

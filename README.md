@@ -118,13 +118,15 @@ Supported baud rates (bits/second): **25000, 50000, 100000, 125000, 250000,
 operations; they do not alter the session's requested baud rate. Open a session
 at the new rate when a target changes its physical link speed.
 
-All function calls use **POST JSON**. Routes are case-sensitive:
+Control calls use **POST JSON**. Binary uploads use **POST application/octet-stream**
+with numeric metadata in the query string. Routes are case-sensitive:
 
 - `POST /api/open`
 - `POST /api/close` with `instanceId`
 - `GET /api/instances` (oldest first, includes baud/TX/RX IDs and active bus rate)
 - `POST /api/instances/{instanceId}/ecu/{FunctionName}`
 - `POST /api/instances/{instanceId}/uds/{FunctionName}`
+- `POST /api/instances/{instanceId}/flash/block?blockId=...&address=...&length=...` (binary complete-block stream)
 
 Numbers may be JSON integers or decimal/`"0x..."` strings. Use strings for
 64-bit addresses/sizes above JavaScript's exact integer range (2^53−1).
@@ -134,8 +136,11 @@ uses an array of uint16 identifiers; `ReadDataByPeriodicIdentifier` uses a hex
 byte string. Write lengths and pointer overload lengths are inferred from the
 decoded data; optional IECUService `WriteMemory.length` must match the data.
 
-The body limit is **12288 bytes**; a byte buffer or IECUService memory chunk
-is at most **4000 decoded bytes**. ISO-TP messages are limited to 4095 bytes.
+The JSON body limit is **12288 bytes**; a byte buffer or IECUService memory chunk
+is at most **4000 decoded bytes**. Binary `ecu/WriteMemory?address=...` and
+`uds/TransferData?blockSequenceCounter=...` accept up to **4000 raw bytes**.
+The complete-block streaming endpoint accepts a raw block up to **1 MiB**
+and feeds it through a bounded 4000-byte working buffer. ISO-TP messages are limited to 4095 bytes.
 Split larger memory images into calls. UDS `RequestDownload`/`RequestUpload`
 negotiates the transfer; respect `MaximumBlockLength`, increment the sequence
 counter modulo 256, and finish with `RequestTransferExit`. UDS compression,
@@ -152,7 +157,8 @@ byte). `GetFlashBlockMap` adds `blocks` with `id`, `address`, `length`, and
 hex `sha256`. The two state getters add `value`.
 
 HTTP statuses: 200 success (201 open), 400 invalid input, 404 unknown
-session/function/file, 408 body timeout, 413 oversized body, 422 ECU rejection
+session/function/file, 408 body timeout, 409 missing/mismatched cached block map,
+413 oversized body, 415 unsupported content type, 422 ECU rejection
 or bad response, 501 upstream function undefined/unimplemented, 502 CAN/ISO-TP
 transport error, 504 ECU response timeout, 500 device failure. Error replies
 include `ok: false` and either protocol status fields or a readable `error`.
@@ -296,9 +302,13 @@ The workflow is:
    workflow before requesting the block map or erasing any flash.
 5. Request the flash block map, compare the complete image's hashes using the
    kernel-specific ECC masks, and skip matching blocks.
-6. Queue erase and download for changed blocks, stream aligned chunks with
-   LZ4 support, and finish each transfer. Busy responses are retried within a
-   bounded deadline; a lost transfer acknowledgment may retry the same counter.
+6. Send each complete changed block in **one raw binary HTTP request**. WiCAN
+   queues its erase and starts RequestDownload as soon as erase admission is
+   acknowledged, while erase is still running. It then sends aligned LZ4 chunks
+   back-to-back: a TransferData acknowledgment confirms queue admission, so the
+   next chunk starts while earlier data is being programmed. Busy responses
+   apply backpressure with 1 ms CAN-pumping retries; a lost acknowledgment may
+   retry the same counter. TransferExit waits for pending writes to complete.
    Blocks are written in descending address order, leaving entry blocks last.
 7. Read a fresh map and verify **every image block**. Close the session. The
    completion message tells you to power-cycle the ECU; no reset is automatic.
@@ -345,9 +355,10 @@ try {
 ```
 
 Every IECUService method is on `api.ecu`; every UDS method is on `api.uds`.
-Each accepts one object with the HTTP API's named parameters. `Uint8Array`,
-ArrayBuffer, and byte arrays are encoded as hex; response `payload` / `data`
-are decoded into `Uint8Array`. `BigInt` addresses/sizes are sent as strings.
+Each accepts one object with the HTTP API's named parameters. `WriteMemory`
+and `TransferData` send their data as raw binary, with address/counter metadata
+in the URL. Other byte parameters retain the JSON hex representation. Response
+`payload` / `data` values are decoded into `Uint8Array`. `BigInt` addresses/sizes are sent as strings.
 `ReadDataByIdentifier.identifiers` stays an integer array. `APIError` preserves
 HTTP status, ECU error code, UDS status and NRC. `ListInstances()`, `Open()`,
 `Close()` and `Recovery()` cover the remaining endpoints.
@@ -356,6 +367,58 @@ Calls serialize per client. Closing waits for queued requests, and evicted IDs
 are reported without silently opening a replacement session mid-transfer.
 `UnlockECU()`, `EnableProgrammingMode()`, `WriteMemory(address, bytes)`, and
 `ExecuteMemory(address)` are positional conveniences for the ECU methods.
+`FlashBlock({blockId, address, data})` uploads a complete binary block and lets
+WiCAN perform the erase/download/transfer/finish loop in one HTTP operation.
+
+### Binary uploads and CAN throughput
+
+The JSON endpoints remain available for existing clients. Raw uploads avoid
+hex expansion and parsing:
+
+```sh
+curl --fail-with-body -X POST "$BASE/api/instances/$ID/ecu/WriteMemory?address=0x40014000" \
+  -H 'Content-Type: application/octet-stream' --data-binary @kernel-chunk.bin
+curl --fail-with-body -X POST "$BASE/api/instances/$ID/uds/TransferData?blockSequenceCounter=1" \
+  -H 'Content-Type: application/octet-stream' --data-binary @transfer-chunk.bin
+```
+
+For firmware programming, the browser uses the complete-block endpoint:
+
+```sh
+# The session must first obtain a successful GetFlashBlockMap. The block ID,
+# address and length must match an entry from that map (example: 128 KiB).
+curl --fail-with-body -X POST "$BASE/api/instances/$ID/flash/block?blockId=6&address=0x40000&length=131072" \
+  -H 'Content-Type: application/octet-stream' --data-binary @block-6.bin
+```
+
+The response includes `bytes`, `transfers`, `retries`, `compressed`, `stage`,
+`eraseCompleted` (whether the success update was observed), and `durationMs`.
+The browser shows progress per completed block. A failed whole-block upload is
+**never retried automatically**; retrying an erase/program transaction needs an
+explicit new attempt. TransferData retries inside the device preserve the same
+counter and bytes, making use of the kernel's duplicate acknowledgment support.
+
+There is no wait for physical erase completion between queueing erase and
+RequestDownload. There is no wait for physical programming after each chunk;
+only its queue acknowledgment is required. TransferExit is the completion
+barrier, followed by the full-image hash verification. The kernel owns one
+active and one waiting write buffer; NRC `0x21` pauses the producer when those
+are occupied. Asynchronous erase failure updates remain observed throughout the
+stream instead of being discarded between HTTP requests.
+
+ESP-IDF receives TCP data independently, buffering upcoming binary bytes while
+the HTTP task drives CAN. Only a 4000-byte working buffer is allocated, rather
+than buffering an entire flash block in ESP32 RAM. The HTTP task retains bus
+ownership for the stream, so another session cannot switch baud or evict the
+active instance halfway through it.
+
+At STmin=0 the driver fills a 32-frame TX queue and waits for TX-idle only at
+ISO-TP flow-control boundaries or the message end. This removes the previous
+one-RTOS-tick drain after **every CAN frame**. Nonzero STmin still waits for
+physical completion before the required separation time. The device honors
+flow-control block size and waits, preserving the target's transport limits.
+Actual bus utilization depends on the ECU's queue capacity, compression ratio,
+flow-control settings and WiFi delivery; no unmeasured saturation rate is claimed.
 
 ### Web development and packaging
 
@@ -404,7 +467,10 @@ TX/RX IDs, parameter validation, protocol status mapping, persistent transfer
 state, segmentation, flow control, block size, STmin, and sequence rollover.
 Python checks cover the MMROFS image format, API/curl coverage, partition layout,
 and generated flash metadata. Browser tests cover JavascriptUI controls, image
-size validation and mobile layout. The JavaScript tests simulate complete E78
+size validation and mobile layout. Native stream tests cover erase/write
+overlap, binary HTTP bodies, LZ4, lost acknowledgments, queue backpressure,
+sequence rollover, truncated uploads and final write completion. The JavaScript
+tests simulate complete E78
 and E92 workflows, sequencing, backup failures, skipped blocks and verification
 failures. Full firmware erase/program operations have not been run on hardware
 as part of the UI build; E92 hardware validation remains outstanding.

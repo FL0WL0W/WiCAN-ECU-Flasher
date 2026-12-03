@@ -28,6 +28,14 @@ export class APIError extends Error {
         this.timeout = result.errorCode === 2 || result.status === 'Timeout' || httpStatus === 504
     }
 }
+export function binaryBytes(data) {
+    if (typeof data === 'string') return fromHex(data)
+    if (data instanceof Uint8Array) return data
+    if (data instanceof ArrayBuffer) return new Uint8Array(data)
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+    if (Array.isArray(data) && data.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return Uint8Array.from(data)
+    throw new Error('Expected binary byte data')
+}
 const byteFields = new Set(['data', 'payload', 'parameters', 'key', 'nodeIdentification',
     'definition', 'controlState', 'optionRecord', 'eventWindow'])
 function encode(method, params) {
@@ -67,12 +75,12 @@ export default class WiCANAPI {
         }
         this.ready = this.Open()
     }
-    async _request(path, params, method = 'POST') {
+    async _request(path, params, method = 'POST', binary = false) {
         let response
         try {
             response = await this.fetch(this.baseURL + path, {
                 method, cache: 'no-store', signal: AbortSignal.timeout(this.requestTimeoutMs),
-                ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params) } : {})
+                ...(method === 'POST' ? { headers: { 'Content-Type': binary ? 'application/octet-stream' : 'application/json' }, body: binary ? params : JSON.stringify(params) } : {})
             })
         } catch (cause) {
             throw new APIError(`WiCAN request failed: ${cause.message}`, { cause })
@@ -83,7 +91,7 @@ export default class WiCANAPI {
         if (!response.ok || result.ok === false) {
             const reason = result.error || (result.status ? `${result.status}${result.negativeResponseCode
                 ? ` (NRC 0x${result.negativeResponseCode.toString(16).padStart(2, '0')})` : ''}` : `ECU error ${result.errorCode ?? response.status}`)
-            throw new APIError(reason, { ...result, httpStatus: response.status })
+            throw new APIError(result.stage ? `${result.stage}: ${reason}` : reason, { ...result, httpStatus: response.status })
         }
         if (typeof result.payload === 'string') result.payload = fromHex(result.payload)
         if (typeof result.data === 'string') result.data = fromHex(result.data)
@@ -111,7 +119,35 @@ export default class WiCANAPI {
             await this.ready
             if (!this.instanceId) throw new Error('Session is unavailable; create a new WiCANAPI instance')
             try {
-                return await this._request(`/api/instances/${encodeURIComponent(this.instanceId)}/${family}/${method}`, encode(method, params))
+                const path = `/api/instances/${encodeURIComponent(this.instanceId)}/${family}/${method}`
+                if ((family === 'ecu' && method === 'WriteMemory' || family === 'uds' && method === 'TransferData') && params.data != null) {
+                    const data = binaryBytes(params.data)
+                    const query = new URLSearchParams(family === 'ecu'
+                        ? { address: String(params.address), ...(params.length == null ? {} : { length: String(params.length) }) }
+                        : { blockSequenceCounter: String(params.blockSequenceCounter) })
+                    return await this._request(`${path}?${query}`, data, 'POST', true)
+                }
+                return await this._request(path, encode(method, params))
+            } catch (error) {
+                if (error.httpStatus === 404) this.instanceId = null
+                throw error
+            }
+        })
+    }
+    /** One raw HTTP body for a complete changed block. WiCAN feeds the next
+     * chunk immediately after the kernel's enqueue acknowledgment, and waits
+     * for physical writes only at TransferExit. Never retry this whole request
+     * automatically: a lost HTTP response is not an erase/program retry signal.
+     */
+    FlashBlock({ blockId, address, data }) {
+        if (this._closing || this.closed) return Promise.reject(new Error('Session is closed'))
+        return this._enqueue(async () => {
+            await this.ready
+            if (!this.instanceId) throw new Error('Session is unavailable; create a new WiCANAPI instance')
+            const bytes = binaryBytes(data)
+            const query = new URLSearchParams({ blockId: String(blockId), address: String(address), length: String(bytes.byteLength) })
+            try {
+                return await this._request(`/api/instances/${encodeURIComponent(this.instanceId)}/flash/block?${query}`, bytes, 'POST', true)
             } catch (error) {
                 if (error.httpStatus === 404) this.instanceId = null
                 throw error

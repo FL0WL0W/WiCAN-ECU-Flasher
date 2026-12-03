@@ -109,20 +109,6 @@ export function planFlash(image, blocks, profile) {
     })
 }
 
-async function busy(operation, { wait = sleep, now = Date.now, timeoutMs = 60000, retryTimeout = false } = {}) {
-    const deadline = now() + timeoutMs
-    let timeouts = 0
-    for (;;) {
-        try { return await operation() }
-        catch (error) {
-            const retry = error instanceof APIError && (error.negativeResponseCode === 0x21 ||
-                retryTimeout && error.timeout && ++timeouts <= 2)
-            if (!retry || now() >= deadline) throw error
-            await wait(25)
-        }
-    }
-}
-
 /** Full image flash. No UDS operations occur before ECU ExecuteMemory succeeds. */
 export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = globalThis.fetch,
     apiFactory = options => new WiCANAPI(options), baseURL = '', storage = globalThis.localStorage,
@@ -150,26 +136,15 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
         const writes = [...changed].sort((a, b) => b.block.address - a.block.address)
         for (let i = 0; i < writes.length; ++i) {
             const { block, data } = writes[i]
-            report(`Erasing block ${block.id} at ${hex(block.address)}`, 0.2 + 0.7 * i / writes.length)
-            const erased = await busy(() => api.uds.QueueEraseFlashBlock({ blockId: block.id }), { wait })
-            if (erased.payload.length !== 5 || erased.payload[3] !== block.id || erased.payload[4] > 2)
-                throw new Error(`Invalid erase response for block ${block.id}`)
-            await busy(() => api.uds.RequestDownload({ address: block.address, size: block.length, dataFormatIdentifier: 0x10 }), { wait })
-            const { value: maximum } = await api.uds.MaximumBlockLength()
-            if (!Number.isInteger(maximum) || maximum < 40 || maximum > 4095) throw new Error('Invalid kernel maximum block length')
-            // Leave room for service/counter, LZ4 decoded length and worst-case
-            // incompressible-block overhead. Flash writes remain 8-byte aligned.
-            const chunkSize = Math.min(4000, Math.floor((maximum - 32) / 8) * 8)
-            let sequence = 1
-            for (let offset = 0; offset < data.length; offset += chunkSize) {
-                const chunk = data.subarray(offset, offset + chunkSize)
-                const result = await busy(() => api.uds.TransferData({ blockSequenceCounter: sequence, data: chunk }), { wait, retryTimeout: true })
-                if (result.payload[0] !== sequence) throw new Error('Transfer acknowledgment sequence mismatch')
-                sequence = (sequence + 1) & 255
-                report(`Writing block ${block.id} · ${Math.min(offset + chunkSize, data.length).toLocaleString()} / ${data.length.toLocaleString()} bytes`,
-                    0.2 + 0.7 * (i + Math.min(offset + chunkSize, data.length) / data.length) / writes.length)
-            }
-            await busy(() => api.uds.RequestTransferExit(), { wait, retryTimeout: true })
+            report(`Streaming block ${block.id} at ${hex(block.address)} · ${data.length.toLocaleString()} bytes`,
+                0.2 + 0.7 * i / writes.length)
+            // One binary body eliminates per-chunk browser/HTTP round trips.
+            // The device queues erase, opens download on its queue ACK, and
+            // sends successive chunks while prior writes run on the ECU.
+            const result = await api.FlashBlock({ blockId: block.id, address: block.address, data })
+            if (result.bytes !== data.length) throw new Error(`Incomplete flash block ${block.id}`)
+            report(`Block ${block.id} complete · ${result.transfers} transfers · ${Math.round(result.durationMs)} ms`,
+                0.2 + 0.7 * (i + 1) / writes.length)
         }
         report('Verifying firmware hashes', 0.92)
         const verified = validateBlockMap((await api.uds.GetFlashBlockMap()).blocks, profile)
