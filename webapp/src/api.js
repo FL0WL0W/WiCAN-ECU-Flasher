@@ -55,7 +55,8 @@ export default class WiCANAPI {
         this.baseURL = baseURL.replace(/\/$/, '')
         this.options = { type, baudRate, txId, rxId, extended, responseTimeoutMs, responsePendingTimeoutMs }
         this.requestTimeoutMs = requestTimeoutMs
-        this.fetch = fetchImpl
+        // Window.fetch requires its Window receiver when called as a method.
+        this.fetch = fetchImpl.bind(globalThis)
         this.instanceId = null
         this._queue = Promise.resolve()
         this._closing = false

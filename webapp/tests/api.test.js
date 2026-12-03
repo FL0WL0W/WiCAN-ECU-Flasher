@@ -62,3 +62,16 @@ test('API method surface covers every pinned firmware operation', () => {
     assert.deepEqual(new Set(ECU_METHODS), names(ecu))
     assert.deepEqual(new Set(UDS_METHODS), names(uds))
 })
+
+test('fetch receives the global receiver for browser-native methods', async () => {
+    const receivers = []
+    const api = new WiCANAPI({ fetchImpl: function (path) {
+        receivers.push(this)
+        assert.equal(this, globalThis)
+        return Promise.resolve(response(path.endsWith('/api/open') ? { instanceId: 'bound-session' } : { ok: true }))
+    } })
+    await api.ready
+    await api.ListInstances()
+    await api.Close()
+    assert.equal(receivers.length, 3)
+})
