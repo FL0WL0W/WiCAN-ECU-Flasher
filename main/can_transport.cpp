@@ -1,0 +1,191 @@
+#include "can_transport.h"
+#include "sdkconfig.h"
+#include "driver/gpio.h"
+#include "esp_timer.h"
+#include "esp_rom_sys.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+namespace {
+void check(esp_err_t err) {
+    if (err != ESP_OK) throw std::runtime_error(esp_err_to_name(err));
+}
+twai_timing_config_t timing(uint32_t baud) {
+    switch (baud) {
+    case 25000: return TWAI_TIMING_CONFIG_25KBITS();
+    case 50000: return TWAI_TIMING_CONFIG_50KBITS();
+    case 100000: return TWAI_TIMING_CONFIG_100KBITS();
+    case 125000: return TWAI_TIMING_CONFIG_125KBITS();
+    case 250000: return TWAI_TIMING_CONFIG_250KBITS();
+    case 500000: return TWAI_TIMING_CONFIG_500KBITS();
+    case 800000: return TWAI_TIMING_CONFIG_800KBITS();
+    case 1000000: return TWAI_TIMING_CONFIG_1MBITS();
+    default: throw std::invalid_argument("unsupported CAN baud rate");
+    }
+}
+}
+bool CANBus::supported(uint32_t baud) {
+    try { (void)timing(baud); return true; } catch (...) { return false; }
+}
+void CANBus::stop() {
+    if (!baud_) return;
+    // twai_stop also permits BUS_OFF. Uninstall cancels all queued frames.
+    (void)twai_stop();
+    check(twai_driver_uninstall());
+    baud_ = 0;
+    if (CONFIG_FLASHER_CAN_STANDBY >= 0)
+        check(gpio_set_level(gpio_num_t(CONFIG_FLASHER_CAN_STANDBY), 1));
+}
+void CANBus::select(uint32_t baud) {
+    auto t = timing(baud); // validate before touching the current controller
+    twai_status_info_t state{};
+    if (baud == baud_ && twai_get_status_info(&state) == ESP_OK && state.state == TWAI_STATE_RUNNING) return;
+    stop();
+    twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(gpio_num_t(CONFIG_FLASHER_CAN_TX),
+                                        gpio_num_t(CONFIG_FLASHER_CAN_RX), TWAI_MODE_NORMAL);
+    g.rx_queue_len = 128;
+    g.tx_queue_len = 8;
+    twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+    check(twai_driver_install(&g, &t, &f));
+    auto err = twai_start();
+    if (err != ESP_OK) { twai_driver_uninstall(); check(err); }
+    baud_ = baud;
+    if (CONFIG_FLASHER_CAN_STANDBY >= 0) {
+        auto pin = gpio_num_t(CONFIG_FLASHER_CAN_STANDBY);
+        check(gpio_reset_pin(pin));
+        check(gpio_set_direction(pin, GPIO_MODE_OUTPUT));
+        check(gpio_set_level(pin, 0)); // WiCAN transceiver: low = active
+    }
+}
+void CANBus::clear() { check(twai_clear_receive_queue()); }
+void CANBus::send(uint32_t id, bool extended, const uint8_t *data, size_t length) {
+    twai_message_t message{};
+    message.identifier = id;
+    message.extd = extended;
+    message.data_length_code = length;
+    memcpy(message.data, data, length);
+    check(twai_transmit(&message, pdMS_TO_TICKS(250)));
+    // Complete physical transmission before reusing the bus or switching baud.
+    const int64_t deadline = esp_timer_get_time() + 250000;
+    for (;;) {
+        twai_status_info_t status{};
+        check(twai_get_status_info(&status));
+        if (status.state != TWAI_STATE_RUNNING) throw std::runtime_error("CAN bus off");
+        if (!status.msgs_to_tx) break;
+        if (esp_timer_get_time() >= deadline) throw std::runtime_error("CAN transmit timeout (no ACK)");
+        vTaskDelay(1);
+    }
+}
+bool CANBus::receive(twai_message_t &message, uint32_t waitMs) {
+    auto err = twai_receive(&message, pdMS_TO_TICKS(waitMs));
+    if (err == ESP_ERR_TIMEOUT) return false;
+    check(err);
+    return true;
+}
+void CANTransport::reset() {
+    incoming_.clear(); expected_ = 0; next_ = 1; receiveDeadline_ = 0;
+}
+void CANTransport::send(const uint8_t *data, size_t length) { bus_.send(tx_, extended_, data, length); }
+void CANTransport::frame(const twai_message_t &m) {
+    if (m.rtr || m.extd != extended_ || m.identifier != rx_ || !m.data_length_code) return;
+    const auto *d = m.data;
+    auto n = m.data_length_code;
+    if ((d[0] >> 4) == 0) {
+        reset();
+        auto length = d[0] & 15;
+        if (length && length <= 7 && length + 1 <= n) Receive(d + 1, length);
+    } else if ((d[0] >> 4) == 1 && n == 8) {
+        reset();
+        expected_ = ((d[0] & 15) << 8) | d[1];
+        if (expected_ <= 7) { reset(); return; }
+        incoming_.assign(d + 2, d + 8);
+        receiveDeadline_ = esp_timer_get_time() + 1000000;
+        const uint8_t fc[] = {0x30, 0, 0};
+        send(fc, sizeof(fc));
+    } else if ((d[0] >> 4) == 2 && expected_) {
+        if (esp_timer_get_time() > receiveDeadline_ || (d[0] & 15) != next_ || n < 2) { reset(); return; }
+        next_ = (next_ + 1) & 15;
+        size_t count = std::min(size_t(n - 1), expected_ - incoming_.size());
+        incoming_.insert(incoming_.end(), d + 1, d + 1 + count);
+        receiveDeadline_ = esp_timer_get_time() + 1000000;
+        if (incoming_.size() == expected_) {
+            expected_ = 0;
+            Receive(incoming_.data(), incoming_.size());
+            incoming_.clear();
+        }
+    }
+}
+void CANTransport::delayImpl(uint32_t ms) {
+    const auto deadline = esp_timer_get_time() + int64_t(ms) * 1000;
+    do {
+        twai_message_t message{};
+        if (bus_.receive(message, 1)) frame(message);
+    } while (esp_timer_get_time() < deadline);
+}
+void CANTransport::sendImpl(const void *data, size_t length) {
+    if (!data || !length || length > 4095) throw std::invalid_argument("ISO-TP payload must be 1..4095 bytes");
+    auto *bytes = static_cast<const uint8_t *>(data);
+    uint8_t d[8]{};
+    if (length <= 7) {
+        d[0] = length;
+        memcpy(d + 1, bytes, length);
+        send(d, length + 1);
+        return;
+    }
+    d[0] = 0x10 | (length >> 8); d[1] = length;
+    memcpy(d + 2, bytes, 6);
+    send(d, 8);
+    size_t offset = 6;
+    uint8_t sequence = 1, blockSize = 0, blockCount = 0;
+    uint32_t separationUs = 0;
+    bool needFlow = true;
+    while (offset < length) {
+        if (needFlow) {
+            auto deadline = esp_timer_get_time() + 1000000;
+            unsigned waits = 0;
+            for (;;) {
+                if (esp_timer_get_time() >= deadline) throw std::runtime_error("ISO-TP flow control timeout");
+                twai_message_t m{};
+                if (!bus_.receive(m, 1)) continue;
+                if (!m.rtr && m.extd == extended_ && m.identifier == rx_ &&
+                    m.data_length_code >= 3 && (m.data[0] >> 4) == 3) {
+                    auto status = m.data[0] & 15;
+                    if (status == 1 && ++waits <= 8) continue;
+                    if (status != 0) throw std::runtime_error("ISO-TP flow control rejected");
+                    blockSize = m.data[1]; blockCount = 0;
+                    const auto st = m.data[2];
+                    if (st <= 0x7F) separationUs = st * 1000;
+                    else if (st >= 0xF1 && st <= 0xF9) separationUs = (st - 0xF0) * 100;
+                    else throw std::runtime_error("invalid ISO-TP STmin");
+                    break;
+                }
+                frame(m);
+            }
+            needFlow = false;
+        }
+        if (separationUs >= 1000) vTaskDelay(pdMS_TO_TICKS((separationUs + 999) / 1000));
+        else if (separationUs) esp_rom_delay_us(separationUs);
+        const size_t count = std::min(size_t(7), length - offset);
+        d[0] = 0x20 | sequence;
+        memcpy(d + 1, bytes + offset, count);
+        send(d, count + 1);
+        offset += count; sequence = (sequence + 1) & 15;
+        needFlow = blockSize && ++blockCount >= blockSize;
+    }
+}
+
+// Transport errors must not unwind through ECUService: its response callbacks
+// capture stack variables and are unregistered when the method returns normally.
+void CANTransport::Send(const void *data, size_t length) {
+    if (!failure.empty()) return;
+    try { sendImpl(data, length); }
+    catch (const std::exception &e) { failure = e.what(); reset(); }
+}
+void CANTransport::delay(uint32_t ms) {
+    if (!failure.empty()) { vTaskDelay(pdMS_TO_TICKS(ms ? ms : 1)); return; }
+    try { delayImpl(ms); }
+    catch (const std::exception &e) { failure = e.what(); reset(); }
+}

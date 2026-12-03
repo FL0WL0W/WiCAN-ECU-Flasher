@@ -1,0 +1,27 @@
+#pragma once
+#include "esp_err.h"
+#include <cstdint>
+struct twai_message_t { uint32_t identifier=0; bool extd=false, rtr=false; uint8_t data_length_code=0; uint8_t data[8]{}; };
+struct twai_timing_config_t { uint32_t baud; };
+struct twai_filter_config_t {};
+struct twai_general_config_t { unsigned rx_queue_len=0, tx_queue_len=0; };
+struct twai_status_info_t { int state=0; unsigned msgs_to_tx=0; };
+constexpr int TWAI_STATE_RUNNING=1, TWAI_MODE_NORMAL=0;
+#define TWAI_TIMING_CONFIG_25KBITS() {25000}
+#define TWAI_TIMING_CONFIG_50KBITS() {50000}
+#define TWAI_TIMING_CONFIG_100KBITS() {100000}
+#define TWAI_TIMING_CONFIG_125KBITS() {125000}
+#define TWAI_TIMING_CONFIG_250KBITS() {250000}
+#define TWAI_TIMING_CONFIG_500KBITS() {500000}
+#define TWAI_TIMING_CONFIG_800KBITS() {800000}
+#define TWAI_TIMING_CONFIG_1MBITS() {1000000}
+#define TWAI_GENERAL_CONFIG_DEFAULT(a,b,c) {}
+#define TWAI_FILTER_CONFIG_ACCEPT_ALL() {}
+int twai_stop();
+int twai_driver_uninstall();
+int twai_driver_install(const twai_general_config_t*,const twai_timing_config_t*,const twai_filter_config_t*);
+int twai_start();
+int twai_get_status_info(twai_status_info_t*);
+int twai_clear_receive_queue();
+int twai_transmit(const twai_message_t*,unsigned);
+int twai_receive(twai_message_t*,unsigned);

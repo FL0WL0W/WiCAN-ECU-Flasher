@@ -1,0 +1,17 @@
+menu "WiCAN ECU Flasher"
+config FLASHER_CAN_TX
+    int "CAN TX GPIO"
+    default 0
+config FLASHER_CAN_RX
+    int "CAN RX GPIO"
+    default 3
+config FLASHER_CAN_STANDBY
+    int "CAN standby GPIO (-1 disables)"
+    default 6
+config FLASHER_WIFI_SSID
+    string "Default access point SSID"
+    default "WiCAN-ECU-Flasher"
+config FLASHER_WIFI_PASSWORD
+    string "Default access point password (empty for open AP)"
+    default "wican-flasher"
+endmenu

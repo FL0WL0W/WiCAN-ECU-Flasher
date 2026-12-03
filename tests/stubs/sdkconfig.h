@@ -1,0 +1,4 @@
+#pragma once
+#define CONFIG_FLASHER_CAN_TX 0
+#define CONFIG_FLASHER_CAN_RX 3
+#define CONFIG_FLASHER_CAN_STANDBY 6

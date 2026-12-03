@@ -1,0 +1,107 @@
+{
+  "Request": {
+    "service": 62,
+    "payload": "00",
+    "expectResponse": true
+  },
+  "DiagnosticSessionControl": {
+    "session": 3
+  },
+  "ECUReset": {
+    "resetType": 1
+  },
+  "ClearDiagnosticInformation": {},
+  "ReadDTCInformation": {
+    "subFunction": 2,
+    "parameters": "ff"
+  },
+  "ReadDataByIdentifier": {
+    "identifiers": [
+      61840
+    ]
+  },
+  "ReadMemoryByAddress": {
+    "address": "0x10000",
+    "size": 16
+  },
+  "ReadScalingDataByIdentifier": {
+    "identifier": 61840
+  },
+  "SecurityAccessRequestSeed": {
+    "level": 1
+  },
+  "SecurityAccessSendKey": {
+    "level": 2,
+    "key": "01020304"
+  },
+  "CommunicationControl": {
+    "controlType": 0,
+    "communicationType": 3
+  },
+  "Authentication": {
+    "subFunction": 0
+  },
+  "ReadDataByPeriodicIdentifier": {
+    "transmissionMode": 1,
+    "identifiers": "01"
+  },
+  "DynamicallyDefineDataIdentifier": {
+    "subFunction": 1,
+    "definition": "f200f1900111"
+  },
+  "TesterPresent": {},
+  "AccessTimingParameter": {
+    "subFunction": 1
+  },
+  "SecuredDataTransmission": {
+    "data": "0102"
+  },
+  "ControlDTCSetting": {
+    "settingType": 1
+  },
+  "ResponseOnEvent": {
+    "eventType": 0
+  },
+  "LinkControl": {
+    "controlType": 1,
+    "parameters": "03"
+  },
+  "WriteDataByIdentifier": {
+    "identifier": 61840,
+    "data": "31574943414e303030303030303030303030"
+  },
+  "InputOutputControlByIdentifier": {
+    "identifier": 256,
+    "controlParameter": 0
+  },
+  "RoutineControl": {
+    "routineType": 1,
+    "routineIdentifier": 65280
+  },
+  "QueueEraseFlashBlock": {
+    "blockId": 0
+  },
+  "RequestDownload": {
+    "address": "0x10000",
+    "size": 256,
+    "dataFormatIdentifier": 0
+  },
+  "RequestUpload": {
+    "address": "0x10000",
+    "size": 256,
+    "dataFormatIdentifier": 0
+  },
+  "TransferData": {
+    "blockSequenceCounter": 1,
+    "data": "01020304"
+  },
+  "RequestTransferExit": {},
+  "RequestFileTransfer": {
+    "modeOfOperation": 4,
+    "parameters": "0008746573742e62696e"
+  },
+  "WriteMemoryByAddress": {
+    "address": "0x10000",
+    "data": "01020304"
+  }
+}

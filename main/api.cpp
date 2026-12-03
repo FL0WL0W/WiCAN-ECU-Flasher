@@ -1,0 +1,488 @@
+#include "api.h"
+#include "can_transport.h"
+#include "ECUService_E38.h"
+#include "ECUService_E78.h"
+#include "ECUService_E92.h"
+#include "UDS.h"
+#include "cJSON.h"
+#include "esp_http_server.h"
+#include "esp_ota_ops.h"
+#include "esp_random.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr size_t maxBody = 12288;
+constexpr size_t maxBytes = 4000;
+struct APIError : std::runtime_error {
+    const char *status;
+    APIError(const char *status, const std::string &text) : std::runtime_error(text), status(status) {}
+};
+[[noreturn]] void bad(const std::string &text) { throw APIError("400 Bad Request", text); }
+using JSON = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+JSON object() { return JSON(cJSON_CreateObject(), cJSON_Delete); }
+JSON body(httpd_req_t *req) {
+    if (req->content_len > maxBody) throw APIError("413 Payload Too Large", "JSON body exceeds 12288 bytes");
+    if (!req->content_len) return object();
+    std::string text(req->content_len, '\0');
+    size_t done = 0;
+    while (done < text.size()) {
+        int n = httpd_req_recv(req, text.data() + done, text.size() - done);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) throw APIError("408 Request Timeout", "request body timed out");
+        if (n <= 0) bad("incomplete request body");
+        done += n;
+    }
+    const char *end = nullptr;
+    JSON json(cJSON_ParseWithLengthOpts(text.c_str(), text.size() + 1, &end, true), cJSON_Delete);
+    if (!json || !cJSON_IsObject(json.get())) bad("expected a JSON object");
+    return json;
+}
+std::string hex(const uint8_t *data, size_t size) {
+    static const char digits[] = "0123456789abcdef";
+    std::string result; result.reserve(size * 2);
+    for (size_t i = 0; i < size; ++i) { result += digits[data[i] >> 4]; result += digits[data[i] & 15]; }
+    return result;
+}
+struct Args {
+    cJSON *json;
+    cJSON *get(const char *key) const { return cJSON_GetObjectItemCaseSensitive(json, key); }
+    uint64_t number(const char *key, uint64_t maximum, uint64_t fallback = 0, bool required = true) const {
+        auto *v = get(key);
+        if (!v) { if (required) bad(std::string("missing ") + key); return fallback; }
+        if (cJSON_IsNumber(v)) {
+            double x = v->valuedouble;
+            if (!std::isfinite(x) || x < 0 || x > 9007199254740991.0 || std::floor(x) != x)
+                bad(std::string(key) + ": expected an exact unsigned integer; use a string for uint64 values");
+            auto n = uint64_t(x);
+            if (n > maximum) bad(std::string(key) + ": out of range");
+            return n;
+        }
+        if (!cJSON_IsString(v)) bad(std::string(key) + ": expected unsigned integer or decimal/0x string");
+        const char *s = v->valuestring;
+        int base = 10;
+        if (s[0] == '0' && s[1] == 'x') { s += 2; base = 16; }
+        if (!*s) bad(std::string(key) + ": empty number");
+        for (const char *p = s; *p; ++p)
+            if (!( (*p >= '0' && *p <= '9') || (base == 16 && ((*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) ))
+                bad(std::string(key) + ": invalid unsigned integer");
+        errno = 0; char *end = nullptr;
+        auto n = strtoull(s, &end, base);
+        if (errno || !end || *end || n > maximum) bad(std::string(key) + ": out of range");
+        return n;
+    }
+    uint8_t u8(const char *key, uint8_t fallback = 0, bool required = true) const { return number(key, UINT8_MAX, fallback, required); }
+    uint16_t u16(const char *key) const { return number(key, UINT16_MAX); }
+    uint32_t u32(const char *key, uint32_t fallback = 0, bool required = true) const { return number(key, UINT32_MAX, fallback, required); }
+    uint64_t u64(const char *key) const { return number(key, UINT64_MAX); }
+    bool boolean(const char *key, bool fallback = false, bool required = false) const {
+        auto *v = get(key);
+        if (!v) { if (required) bad(std::string("missing ") + key); return fallback; }
+        if (!cJSON_IsBool(v)) bad(std::string(key) + ": expected boolean");
+        return cJSON_IsTrue(v);
+    }
+    std::string string(const char *key) const {
+        auto *v = get(key);
+        if (!cJSON_IsString(v)) bad(std::string(key) + ": expected string");
+        return v->valuestring;
+    }
+    std::vector<uint8_t> bytes(const char *key, bool required = true) const {
+        if (!get(key) && !required) return {};
+        auto s = string(key);
+        if (s.size() % 2 || s.size() / 2 > maxBytes) bad(std::string(key) + ": expected even-length hex string, at most 4000 bytes");
+        auto nibble = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            bad("invalid hex byte string");
+        };
+        std::vector<uint8_t> result; result.reserve(s.size() / 2);
+        for (size_t i = 0; i < s.size(); i += 2) result.push_back((nibble(s[i]) << 4) | nibble(s[i+1]));
+        return result;
+    }
+    std::vector<uint16_t> identifiers() const {
+        auto *v = get("identifiers");
+        if (!cJSON_IsArray(v) || !cJSON_GetArraySize(v) || cJSON_GetArraySize(v) > 2047)
+            bad("identifiers: expected 1..2047 uint16 identifiers");
+        std::vector<uint16_t> out;
+        cJSON *item;
+        cJSON_ArrayForEach(item, v) {
+            auto wrapper = object();
+            cJSON_AddItemToObject(wrapper.get(), "value", cJSON_Duplicate(item, true));
+            out.push_back(Args{wrapper.get()}.u16("value"));
+        }
+        return out;
+    }
+};
+CANBus bus;
+struct Instance {
+    std::string id, type;
+    uint32_t baud, rx, tx;
+    bool extended;
+    CANTransport transport;
+    std::unique_ptr<IECUService> ecu;
+    UDS uds;
+    Instance(std::string id, std::string type, uint32_t baud, uint32_t rx, uint32_t tx,
+             bool extended, uint32_t timeout, uint32_t pending)
+        : id(id), type(type), baud(baud), rx(rx), tx(tx), extended(extended),
+          transport(bus, rx, tx, extended),
+          uds(&transport, [this](uint32_t ms) { transport.delay(ms); }, timeout, pending) {
+        auto delay = [this](uint32_t ms) { transport.delay(ms); };
+        if (type == "E38") ecu = std::make_unique<ECUService_E38>(&transport, delay);
+        else if (type == "E78") ecu = std::make_unique<ECUService_E78>(&transport, delay);
+        else if (type == "E92") ecu = std::make_unique<ECUService_E92>(&transport, delay);
+        else if (type == "GMCAN") ecu = std::make_unique<ECUService_GMCAN>(&transport, delay);
+        else bad("type must be E38, E78, E92, or GMCAN");
+    }
+};
+// HTTPD invokes every handler on one task, so this FIFO and CANBus have one owner.
+std::deque<std::unique_ptr<Instance>> instances;
+JSON describe(const Instance &s) {
+    auto result = object();
+    cJSON_AddStringToObject(result.get(), "instanceId", s.id.c_str());
+    cJSON_AddStringToObject(result.get(), "type", s.type.c_str());
+    cJSON_AddNumberToObject(result.get(), "baudRate", s.baud);
+    cJSON_AddNumberToObject(result.get(), "rxId", s.rx);
+    cJSON_AddNumberToObject(result.get(), "txId", s.tx);
+    cJSON_AddBoolToObject(result.get(), "extended", s.extended);
+    return result;
+}
+esp_err_t reply(httpd_req_t *req, cJSON *json, const char *status = "200 OK") {
+    std::unique_ptr<char, decltype(&cJSON_free)> text(cJSON_PrintUnformatted(json), cJSON_free);
+    if (!text) throw std::bad_alloc();
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, text.get());
+}
+const char *ecuStatus(ECUServiceErrorCode code) {
+    switch (code) {
+    case ECU_SERVICE_ERROR_NONE: return "200 OK";
+    case ECU_SERVICE_ERROR_TIMEOUT: return "504 Gateway Timeout";
+    case ECU_SERVICE_ERROR_FUNCTION_UNDEFINED:
+    case ECU_SERVICE_ERROR_FUNCTION_NOT_IMPLEMENTED: return "501 Not Implemented";
+    default: return "422 Unprocessable Entity";
+    }
+}
+const char *udsStatus(UDSStatus code) {
+    switch (code) {
+    case UDSStatus::Ok: return "200 OK";
+    case UDSStatus::Timeout: return "504 Gateway Timeout";
+    case UDSStatus::InvalidArgument: return "400 Bad Request";
+    default: return "422 Unprocessable Entity";
+    }
+}
+const char *udsName(UDSStatus code) {
+    switch (code) {
+    case UDSStatus::Ok: return "Ok";
+    case UDSStatus::Timeout: return "Timeout";
+    case UDSStatus::NegativeResponse: return "NegativeResponse";
+    case UDSStatus::InvalidArgument: return "InvalidArgument";
+    case UDSStatus::CompressionError: return "CompressionError";
+    }
+    return "Unknown";
+}
+ECUServiceErrorCode callECU(Instance &s, const std::string &method, const Args &a, cJSON *out) {
+    auto &ecu = *s.ecu;
+    if (method == "Connect") return ecu.Connect();
+    if (method == "Disconnect") return ecu.Disconnect();
+    if (method == "SuppressBroadcastMessages") return ecu.SuppressBroadcastMessages(a.boolean("suppress", false, true));
+    if (method == "IncreaseCommunicationSpeed") return ecu.IncreaseCommunicationSpeed();
+    if (method == "DecreaseCommunicationSpeed") return ecu.DecreaseCommunicationSpeed();
+    if (method == "UnlockECU") return ecu.UnlockECU();
+    if (method == "EnableProgrammingMode") return ecu.EnableProgrammingMode();
+    if (method == "ExecuteMemory") return ecu.ExecuteMemory(a.u32("address"));
+    if (method == "ResetECU") return ecu.ResetECU();
+    if (method == "QueryInformation") {
+        ECUInformation info{};
+        auto code = ecu.QueryInformation(&info);
+        if (code == ECU_SERVICE_ERROR_NONE) {
+            char vin[18]{}; memcpy(vin, info.ECUVin, 17);
+            cJSON_AddStringToObject(out, "vin", vin);
+            cJSON_AddStringToObject(out, "vinHex", hex(info.ECUVin, 17).c_str());
+        }
+        return code;
+    }
+    if (method == "ReadMemory" || method == "WriteMemory") {
+        auto address = a.u32("address");
+        std::vector<uint8_t> data;
+        if (method == "ReadMemory") {
+            auto length = a.number("length", maxBytes);
+            if (!length) bad("length must be positive");
+            data.resize(length);
+        } else {
+            data = a.bytes("data");
+            if (data.empty()) bad("data must not be empty");
+            if (a.get("length") && a.u32("length") != data.size()) bad("length must equal decoded data length");
+        }
+        if (uint64_t(address) + data.size() > (uint64_t(1) << 32)) bad("memory range overflows uint32 address space");
+        auto code = method == "ReadMemory" ? ecu.ReadMemory(address, data.data(), data.size())
+                                           : ecu.WriteMemory(address, data.data(), data.size());
+        if (method == "ReadMemory" && code == ECU_SERVICE_ERROR_NONE)
+            cJSON_AddStringToObject(out, "data", hex(data.data(), data.size()).c_str());
+        return code;
+    }
+    throw APIError("404 Not Found", "unknown IECUService function");
+}
+UDSResponse callUDS(Instance &s, const std::string &method, const Args &a, cJSON *out) {
+    auto &uds = s.uds;
+    if (method == "Request") return uds.Request(a.u8("service"), a.bytes("payload", false), a.boolean("expectResponse", true));
+    if (method == "DiagnosticSessionControl") return uds.DiagnosticSessionControl(a.u8("session"), a.boolean("suppressPositiveResponse"));
+    if (method == "ECUReset") return uds.ECUReset(a.u8("resetType"), a.boolean("suppressPositiveResponse"));
+    if (method == "ClearDiagnosticInformation") return uds.ClearDiagnosticInformation(a.number("dtcGroup", 0xFFFFFF, 0xFFFFFF, false));
+    if (method == "ReadDTCInformation") return uds.ReadDTCInformation(a.u8("subFunction"), a.bytes("parameters", false));
+    if (method == "ReadDataByIdentifier") return uds.ReadDataByIdentifier(a.identifiers());
+    if (method == "ReadMemoryByAddress") return uds.ReadMemoryByAddress(a.u64("address"), a.u64("size"), a.u8("addressLength", 4, false), a.u8("sizeLength", 4, false));
+    if (method == "ReadScalingDataByIdentifier") return uds.ReadScalingDataByIdentifier(a.u16("identifier"));
+    if (method == "SecurityAccessRequestSeed") return uds.SecurityAccessRequestSeed(a.u8("level"), a.bytes("parameters", false));
+    if (method == "SecurityAccessSendKey") return uds.SecurityAccessSendKey(a.u8("level"), a.bytes("key"));
+    if (method == "CommunicationControl") return uds.CommunicationControl(a.u8("controlType"), a.u8("communicationType"), a.bytes("nodeIdentification", false), a.boolean("suppressPositiveResponse"));
+    if (method == "Authentication") return uds.Authentication(a.u8("subFunction"), a.bytes("parameters", false), a.boolean("suppressPositiveResponse"));
+    if (method == "ReadDataByPeriodicIdentifier") return uds.ReadDataByPeriodicIdentifier(a.u8("transmissionMode"), a.bytes("identifiers"));
+    if (method == "DynamicallyDefineDataIdentifier") return uds.DynamicallyDefineDataIdentifier(a.u8("subFunction"), a.bytes("definition"));
+    if (method == "TesterPresent") return uds.TesterPresent(a.boolean("suppressPositiveResponse"));
+    if (method == "AccessTimingParameter") return uds.AccessTimingParameter(a.u8("subFunction"), a.bytes("parameters", false));
+    if (method == "SecuredDataTransmission") return uds.SecuredDataTransmission(a.bytes("data"));
+    if (method == "ControlDTCSetting") return uds.ControlDTCSetting(a.u8("settingType"), a.bytes("optionRecord", false), a.boolean("suppressPositiveResponse"));
+    if (method == "ResponseOnEvent") return uds.ResponseOnEvent(a.u8("eventType"), a.bytes("eventWindow", false), a.boolean("suppressPositiveResponse"));
+    if (method == "LinkControl") return uds.LinkControl(a.u8("controlType"), a.bytes("parameters", false), a.boolean("suppressPositiveResponse"));
+    if (method == "WriteDataByIdentifier") return uds.WriteDataByIdentifier(a.u16("identifier"), a.bytes("data"));
+    if (method == "InputOutputControlByIdentifier") return uds.InputOutputControlByIdentifier(a.u16("identifier"), a.u8("controlParameter"), a.bytes("controlState", false));
+    if (method == "RoutineControl") return uds.RoutineControl(a.u8("routineType"), a.u16("routineIdentifier"), a.bytes("optionRecord", false));
+    if (method == "QueueEraseFlashBlock") return uds.QueueEraseFlashBlock(a.u8("blockId"));
+    if (method == "RequestDownload") return uds.RequestDownload(a.u64("address"), a.u64("size"), a.u8("dataFormatIdentifier", 0x10, false), a.u8("addressLength", 4, false), a.u8("sizeLength", 4, false));
+    if (method == "RequestUpload") return uds.RequestUpload(a.u64("address"), a.u64("size"), a.u8("dataFormatIdentifier", 0x10, false), a.u8("addressLength", 4, false), a.u8("sizeLength", 4, false));
+    if (method == "TransferData") return uds.TransferData(a.u8("blockSequenceCounter"), a.bytes("data", false));
+    if (method == "RequestTransferExit") return uds.RequestTransferExit(a.bytes("parameters", false));
+    if (method == "RequestFileTransfer") return uds.RequestFileTransfer(a.u8("modeOfOperation"), a.bytes("parameters"));
+    if (method == "WriteMemoryByAddress") return uds.WriteMemoryByAddress(a.u64("address"), a.bytes("data"), a.u8("addressLength", 4, false), a.u8("sizeLength", 4, false));
+    if (method == "GetFlashBlockMap") {
+        std::vector<UDSFlashBlock> blocks;
+        auto result = uds.GetFlashBlockMap(blocks);
+        auto *array = cJSON_AddArrayToObject(out, "blocks");
+        if (result.Ok()) for (const auto &block : blocks) {
+            auto item = object();
+            cJSON_AddNumberToObject(item.get(), "id", block.id);
+            cJSON_AddNumberToObject(item.get(), "address", block.address);
+            cJSON_AddNumberToObject(item.get(), "length", block.length);
+            cJSON_AddStringToObject(item.get(), "sha256", hex(block.sha256.data(), block.sha256.size()).c_str());
+            cJSON_AddItemToArray(array, item.release());
+        }
+        return result;
+    }
+    if (method == "UsesLZ4Compression") {
+        cJSON_AddBoolToObject(out, "value", uds.UsesLZ4Compression()); return {};
+    }
+    if (method == "MaximumBlockLength") {
+        cJSON_AddNumberToObject(out, "value", uds.MaximumBlockLength()); return {};
+    }
+    throw APIError("404 Not Found", "unknown UDS function");
+}
+std::string path(httpd_req_t *req) {
+    std::string uri(req->uri);
+    return uri.substr(0, uri.find('?'));
+}
+std::string filePath(const std::string &uri) {
+    // Decode once and reject traversal/separators concealed in percent escapes.
+    std::string decoded;
+    for (size_t i = 0; i < uri.size(); ++i) {
+        unsigned char c = uri[i];
+        if (c == '%') {
+            if (i + 2 >= uri.size()) bad("invalid URL encoding");
+            auto digit = [](char d) -> int {
+                if (d >= '0' && d <= '9') return d - '0';
+                if (d >= 'a' && d <= 'f') return d - 'a' + 10;
+                if (d >= 'A' && d <= 'F') return d - 'A' + 10;
+                bad("invalid URL encoding");
+            };
+            c = (digit(uri[i+1]) << 4) | digit(uri[i+2]); i += 2;
+            if (c == '/' || c == '\\') bad("encoded separator");
+        }
+        if (c < 32 || c == 127 || c == '\\' || c == '%') bad("invalid file path");
+        decoded += char(c);
+    }
+    if (decoded.empty() || decoded[0] != '/' || decoded.size() > 240) bad("invalid file path");
+    size_t start = 1;
+    while (start <= decoded.size()) {
+        auto end = decoded.find('/', start);
+        auto part = decoded.substr(start, end == std::string::npos ? end : end - start);
+        if (part == "." || part == "..") bad("path traversal");
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    if (decoded == "/") decoded = "/index.html";
+    return "/mm" + decoded;
+}
+const char *mime(const std::string &p) {
+    auto dot = p.rfind('.'); auto ext = dot == std::string::npos ? "" : p.substr(dot);
+    if (ext == ".html") return "text/html; charset=utf-8";
+    if (ext == ".js") return "text/javascript; charset=utf-8";
+    if (ext == ".css") return "text/css; charset=utf-8";
+    if (ext == ".json" || ext == ".map") return "application/json";
+    if (ext == ".svg") return "image/svg+xml";
+    if (ext == ".png") return "image/png";
+    if (ext == ".ico") return "image/x-icon";
+    if (ext == ".wasm") return "application/wasm";
+    if (ext == ".woff2") return "font/woff2";
+    return "application/octet-stream";
+}
+esp_err_t serve(httpd_req_t *req, const std::string &uri) {
+    auto name = filePath(uri);
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(name.c_str(), "rb"), fclose);
+    if (!file) {
+        char accepted[256]{};
+        bool gzip = httpd_req_get_hdr_value_str(req, "Accept-Encoding", accepted, sizeof(accepted)) == ESP_OK && strstr(accepted, "gzip");
+        if (gzip) {
+            file.reset(fopen((name + ".gz").c_str(), "rb"));
+            if (file) httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+        }
+    }
+    if (!file) throw APIError("404 Not Found", "file not found");
+    httpd_resp_set_type(req, mime(name));
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
+    char chunk[2048]; size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), file.get())))
+        if (httpd_resp_send_chunk(req, chunk, n) != ESP_OK) return ESP_FAIL;
+    if (ferror(file.get())) return ESP_FAIL;
+    return httpd_resp_send_chunk(req, nullptr, 0);
+}
+esp_err_t handle(httpd_req_t *req) {
+    auto uri = path(req);
+    if (req->method == HTTP_GET) {
+        if (uri == "/api/instances") {
+            auto out = object(); auto *array = cJSON_AddArrayToObject(out.get(), "instances");
+            for (const auto &s : instances) cJSON_AddItemToArray(array, describe(*s).release());
+            cJSON_AddNumberToObject(out.get(), "activeBaudRate", bus.baud());
+            return reply(req, out.get());
+        }
+        if (uri.rfind("/api/", 0) == 0) throw APIError("404 Not Found", "unknown endpoint");
+        return serve(req, uri);
+    }
+    if (uri == "/api/recovery" || uri == "/command/resetToOTAUpdater") {
+        auto *factory = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, "factory");
+        if (!factory) throw APIError("404 Not Found", "factory partition not found");
+        auto err = esp_ota_set_boot_partition(factory);
+        if (err != ESP_OK) throw APIError("500 Internal Server Error", esp_err_to_name(err));
+        auto out = object(); cJSON_AddStringToObject(out.get(), "bootPartition", "factory");
+        auto result = reply(req, out.get());
+        vTaskDelay(pdMS_TO_TICKS(200)); esp_restart(); return result;
+    }
+    auto json = body(req); Args a{json.get()};
+    if (uri == "/api/open") {
+        auto type = a.string("type");
+        auto baud = a.u32("baudRate");
+        if (!CANBus::supported(baud)) bad("unsupported CAN baud rate");
+        bool extended = a.boolean("extended");
+        auto maxId = extended ? 0x1FFFFFFFu : 0x7FFu;
+        auto rx = a.number("rxId", maxId, 0x7E8, false), tx = a.number("txId", maxId, 0x7E0, false);
+        if (rx == tx) bad("rxId and txId must differ");
+        auto timeout = a.number("responseTimeoutMs", 60000, 500, false);
+        auto pending = a.number("responsePendingTimeoutMs", 60000, 5000, false);
+        if (!timeout || !pending) bad("timeouts must be positive");
+        std::string id;
+        do {
+            char text[17]; snprintf(text, sizeof(text), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
+            id = text;
+        } while (std::any_of(instances.begin(), instances.end(), [&](const auto &s) { return s->id == id; }));
+        auto s = std::make_unique<Instance>(id, type, baud, rx, tx, extended, timeout, pending);
+        bus.select(baud); // failed opens never evict a valid session
+        auto out = describe(*s);
+        if (instances.size() == 8) {
+            cJSON_AddStringToObject(out.get(), "evictedInstanceId", instances.front()->id.c_str());
+            instances.pop_front();
+        } else cJSON_AddNullToObject(out.get(), "evictedInstanceId");
+        instances.push_back(std::move(s));
+        return reply(req, out.get(), "201 Created");
+    }
+    if (uri == "/api/close") {
+        auto id = a.string("instanceId");
+        auto it = std::find_if(instances.begin(), instances.end(), [&](const auto &s) { return s->id == id; });
+        if (it == instances.end()) throw APIError("404 Not Found", "unknown or evicted instanceId");
+        instances.erase(it);
+        if (instances.empty()) bus.stop();
+        auto out = object(); cJSON_AddBoolToObject(out.get(), "closed", true);
+        return reply(req, out.get());
+    }
+    const std::string prefix = "/api/instances/";
+    if (uri.rfind(prefix, 0) != 0) throw APIError("404 Not Found", "unknown endpoint");
+    auto slash = uri.find('/', prefix.size());
+    if (slash == std::string::npos) throw APIError("404 Not Found", "missing function path");
+    auto id = uri.substr(prefix.size(), slash - prefix.size());
+    auto it = std::find_if(instances.begin(), instances.end(), [&](const auto &s) { return s->id == id; });
+    if (it == instances.end()) throw APIError("404 Not Found", "unknown or evicted instanceId");
+    auto rest = uri.substr(slash + 1); slash = rest.find('/');
+    if (slash == std::string::npos) throw APIError("404 Not Found", "expected ecu/Function or uds/Function");
+    auto family = rest.substr(0, slash), method = rest.substr(slash + 1);
+    if (family != "ecu" && family != "uds") throw APIError("404 Not Found", "unknown service family");
+    auto &s = **it;
+    bus.select(s.baud);
+    bus.clear();
+    s.transport.reset(); s.transport.failure.clear();
+    auto out = object(); cJSON_AddStringToObject(out.get(), "instanceId", s.id.c_str());
+    const char *status;
+    try {
+        if (family == "ecu") {
+            auto code = callECU(s, method, a, out.get());
+            cJSON_AddBoolToObject(out.get(), "ok", code == ECU_SERVICE_ERROR_NONE);
+            cJSON_AddNumberToObject(out.get(), "errorCode", code); status = ecuStatus(code);
+        } else {
+            auto result = callUDS(s, method, a, out.get());
+            cJSON_AddBoolToObject(out.get(), "ok", result.Ok());
+            cJSON_AddStringToObject(out.get(), "status", udsName(result.status));
+            cJSON_AddNumberToObject(out.get(), "negativeResponseCode", result.negativeResponseCode);
+            cJSON_AddStringToObject(out.get(), "payload", hex(result.payload.data(), result.payload.size()).c_str());
+            status = udsStatus(result.status);
+        }
+    } catch (const APIError &) { throw; }
+      catch (...) {
+        // Upstream temporary callbacks can capture stack variables. Destroy the
+        // session if an unexpected exception unwinds past their unregister call.
+        instances.erase(it); throw;
+    }
+    if (!s.transport.failure.empty()) {
+        cJSON_AddBoolToObject(out.get(), "transportError", true);
+        cJSON_AddStringToObject(out.get(), "error", s.transport.failure.c_str());
+        cJSON_ReplaceItemInObjectCaseSensitive(out.get(), "ok", cJSON_CreateBool(false));
+        status = "502 Bad Gateway";
+    }
+    return reply(req, out.get(), status);
+}
+esp_err_t handler(httpd_req_t *req) {
+    try { return handle(req); }
+    catch (const std::exception &e) {
+        auto *api = dynamic_cast<const APIError *>(&e);
+        auto out = object();
+        cJSON_AddBoolToObject(out.get(), "ok", false);
+        cJSON_AddStringToObject(out.get(), "error", e.what());
+        // Close on rejected bodies so unread bytes cannot become the next request.
+        httpd_resp_set_hdr(req, "Connection", "close");
+        auto result = reply(req, out.get(), api ? api->status : "500 Internal Server Error");
+        return result == ESP_OK ? ESP_FAIL : result;
+    }
+}
+}
+void start_api() {
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.uri_match_fn = httpd_uri_match_wildcard;
+    config.stack_size = 12288;
+    config.recv_wait_timeout = 10;
+    config.send_wait_timeout = 10;
+    config.lru_purge_enable = true;
+    httpd_handle_t server = nullptr;
+    ESP_ERROR_CHECK(httpd_start(&server, &config));
+    httpd_uri_t get{}; get.uri = "/*"; get.method = HTTP_GET; get.handler = handler;
+    httpd_uri_t post{}; post.uri = "/*"; post.method = HTTP_POST; post.handler = handler;
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &get));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &post));
+}
