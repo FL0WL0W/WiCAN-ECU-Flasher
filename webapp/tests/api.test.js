@@ -95,3 +95,16 @@ test('raw TransferData and complete block streaming avoid hex/JSON bodies', asyn
     mock.setFail(null)
     await api.Close()
 })
+
+test('ECU errors retain the exact function, service and rejection code', async () => {
+    const mock = mockFetch(), api = new WiCANAPI({ fetchImpl: mock.fetchImpl })
+    await api.ready
+    mock.setFail({ status: 422, body: { ok: false, errorCode: 3, requestService: 0xa5, negativeResponseCode: 0x11 } })
+    await assert.rejects(api.EnableProgrammingMode(), error => {
+        assert.match(error.message, /ecu\.EnableProgrammingMode/)
+        assert.match(error.message, /service 0xa5/)
+        assert.match(error.message, /NRC 0x11/)
+        return error.errorCode === 3
+    })
+    mock.setFail(null); await api.Close()
+})

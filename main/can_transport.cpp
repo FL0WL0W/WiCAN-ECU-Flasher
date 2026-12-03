@@ -91,6 +91,18 @@ bool CANBus::receive(twai_message_t &message, uint32_t waitMs) {
     check(err);
     return true;
 }
+void CANTransport::clearDiagnostics() {
+    lastRequestService = lastRequestSubfunction = lastResponseService = negativeResponseCode = 0;
+    hasNegativeResponse = false;
+}
+void CANTransport::deliver(const uint8_t *data, size_t length) {
+    if (length) lastResponseService = data[0];
+    if (length >= 3 && data[0] == 0x7f && data[1] == lastRequestService) {
+        hasNegativeResponse = true;
+        negativeResponseCode = data[2];
+    }
+    Receive(data, length);
+}
 void CANTransport::reset() {
     incoming_.clear(); expected_ = 0; next_ = 1; receiveDeadline_ = 0;
 }
@@ -102,7 +114,7 @@ void CANTransport::frame(const twai_message_t &m) {
     if ((d[0] >> 4) == 0) {
         reset();
         auto length = d[0] & 15;
-        if (length && length <= 7 && length + 1 <= n) Receive(d + 1, length);
+        if (length && length <= 7 && length + 1 <= n) deliver(d + 1, length);
     } else if ((d[0] >> 4) == 1 && n == 8) {
         reset();
         expected_ = ((d[0] & 15) << 8) | d[1];
@@ -119,7 +131,7 @@ void CANTransport::frame(const twai_message_t &m) {
         receiveDeadline_ = esp_timer_get_time() + 1000000;
         if (incoming_.size() == expected_) {
             expected_ = 0;
-            Receive(incoming_.data(), incoming_.size());
+            deliver(incoming_.data(), incoming_.size());
             incoming_.clear();
         }
     }
@@ -134,6 +146,9 @@ void CANTransport::delayImpl(uint32_t ms) {
 void CANTransport::sendImpl(const void *data, size_t length) {
     if (!data || !length || length > 4095) throw std::invalid_argument("ISO-TP payload must be 1..4095 bytes");
     auto *bytes = static_cast<const uint8_t *>(data);
+    clearDiagnostics();
+    lastRequestService = bytes[0];
+    lastRequestSubfunction = length > 1 ? bytes[1] : 0;
     uint8_t d[8]{};
     if (length <= 7) {
         d[0] = length;
@@ -172,9 +187,10 @@ void CANTransport::sendImpl(const void *data, size_t length) {
             }
             needFlow = false;
         }
-        if (separationUs) bus_.flush();
-        if (separationUs >= 1000) vTaskDelay(pdMS_TO_TICKS((separationUs + 999) / 1000));
-        else if (separationUs) esp_rom_delay_us(separationUs);
+        const uint32_t separation = std::max(separationUs, minimumSeparationUs);
+        if (separation) bus_.flush();
+        if (separation >= 1000) vTaskDelay(pdMS_TO_TICKS((separation + 999) / 1000));
+        else if (separation) esp_rom_delay_us(separation);
         const size_t count = std::min(size_t(7), length - offset);
         d[0] = 0x20 | sequence;
         memcpy(d + 1, bytes + offset, count);

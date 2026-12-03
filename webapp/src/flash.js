@@ -18,6 +18,13 @@ export function kernelWriteChunks(image, address) {
 export async function loadKernel(api, profile, kernel, report, wait = sleep) {
     report('Unlocking ECU', 0.02)
     await api.ecu.UnlockECU()
+    report('Suppressing broadcast messages', 0.025)
+    try { await api.ecu.SuppressBroadcastMessages({ suppress: true }) }
+    catch (error) {
+        // The custom application may omit the acknowledgment; stock ECUs need
+        // the command before A5 01 or reject it with conditions-not-correct.
+        if (!isTimeout(error)) throw error
+    }
     // Some firmware resets into its bootloader without transmitting the 0x50
     // response. This bench-tested timeout is provisional until a RAM write ACKs.
     report('Entering programming mode', 0.03)
@@ -31,7 +38,8 @@ export async function loadKernel(api, profile, kernel, report, wait = sleep) {
     for (let i = 0; i < chunks.length; ++i) {
         const { address, data } = chunks[i]
         report(`Loading kernel ${i + 1}/${chunks.length}`, 0.04 + 0.07 * i / chunks.length)
-        await api.ecu.WriteMemory({ address, data })
+        try { await api.ecu.WriteMemory({ address, data }) }
+        catch (error) { error.message = `Kernel load at ${hex(address)} (${data.length} bytes): ${error.message}`; throw error }
     }
     report('Starting kernel', 0.12)
     // ExecuteMemory returns success only after receiving the kernel's 0x99 ready.

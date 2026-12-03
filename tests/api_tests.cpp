@@ -75,6 +75,12 @@ int main() {
     call(second,"uds/TesterPresent"); assert(fake::rate==250000);
     fake::negative=true;
     assert(call(first,"uds/TesterPresent").status=="422 Unprocessable Entity");
+    auto rejected=call(first,"ecu/EnableProgrammingMode");
+    auto rejection=response(rejected);
+    assert(rejected.status=="422 Unprocessable Entity");
+    assert(cJSON_GetObjectItem(rejection.get(),"requestService")->valueint==0x10);
+    assert(cJSON_GetObjectItem(rejection.get(),"negativeResponseCode")->valueint==0x22);
+    assert(std::string(cJSON_GetObjectItem(rejection.get(),"function")->valuestring)=="EnableProgrammingMode");
     fake::negative=false; fake::respond=false;
     assert(call(first,"uds/TesterPresent").status=="504 Gateway Timeout");
     fake::respond=true;
@@ -211,6 +217,15 @@ int main() {
         assert(fake::tx[i].data[0]==(0x20|(i&15)));
         assert(fake::times[i]-fake::times[i-1]>=2000);
     }
+    // Stock ECU RAM loading has a conservative floor independent of an
+    // advertised STmin=0. Kernel UDS streaming below retains the burst path.
+    fake::tx.clear();fake::times.clear();fake::rx.clear();
+    fake::onTransmit=[](const twai_message_t&m){if((m.data[0]>>4)==1)fake::enqueue({0x30,0,0});};
+    t.minimumSeparationUs=1000;
+    t.Send(data.data(),data.size());
+    assert(t.failure.empty() && fake::tx.size()==21);
+    for(size_t i=1;i<fake::times.size();++i)assert(fake::times[i]-fake::times[i-1]>=1000);
+    t.minimumSeparationUs=0;
     // With zero STmin, consecutive frames are queued as a burst. Only the
     // first frame and the completed burst wait for hardware TX-idle.
     fake::queuedTx=true; fake::idleWaits=0; fake::tx.clear(); fake::rx.clear();

@@ -130,6 +130,10 @@ export default class WiCANAPI {
                 return await this._request(path, encode(method, params))
             } catch (error) {
                 if (error.httpStatus === 404) this.instanceId = null
+                const service = error.requestService ? `, service 0x${error.requestService.toString(16).padStart(2, '0')}` : ''
+                const nrc = error.negativeResponseCode && !error.message.includes('NRC')
+                    ? `, NRC 0x${error.negativeResponseCode.toString(16).padStart(2, '0')}` : ''
+                error.message = `${family}.${method}: ${error.message}${service}${nrc}`
                 throw error
             }
         })

@@ -480,7 +480,10 @@ esp_err_t handle(httpd_req_t *req) {
     auto &s = **it;
     bus.select(s.baud);
     bus.clear();
-    s.transport.reset(); s.transport.failure.clear();
+    s.transport.reset(); s.transport.failure.clear(); s.transport.clearDiagnostics();
+    // Stock RAM loaders can require conservative pacing even when advertising
+    // STmin=0. Kernel UDS flash streaming retains the queued, zero-gap path.
+    s.transport.minimumSeparationUs = family == "ecu" ? 1000 : 0;
     auto out = object(); cJSON_AddStringToObject(out.get(), "instanceId", s.id.c_str());
     const char *status;
     try {
@@ -532,6 +535,14 @@ esp_err_t handle(httpd_req_t *req) {
             } else code = callECU(s, method, a, out.get());
             cJSON_AddBoolToObject(out.get(), "ok", code == ECU_SERVICE_ERROR_NONE);
             cJSON_AddNumberToObject(out.get(), "errorCode", code); status = ecuStatus(code);
+            cJSON_AddStringToObject(out.get(), "function", method.c_str());
+            if (code != ECU_SERVICE_ERROR_NONE && s.transport.lastRequestService) {
+                cJSON_AddNumberToObject(out.get(), "requestService", s.transport.lastRequestService);
+                cJSON_AddNumberToObject(out.get(), "requestSubfunction", s.transport.lastRequestSubfunction);
+                cJSON_AddNumberToObject(out.get(), "responseService", s.transport.lastResponseService);
+                if (s.transport.hasNegativeResponse)
+                    cJSON_AddNumberToObject(out.get(), "negativeResponseCode", s.transport.negativeResponseCode);
+            }
         } else {
             UDSResponse result;
             if (binary) {

@@ -150,7 +150,12 @@ length. There is no implicit tester-present timer or automatic reconnect.
 
 IECUService replies include `ok` and the original numeric `errorCode`:
 0 success, 1 undefined, 2 timeout, 3 bad response, 4 unimplemented, 5 bad key.
-`QueryInformation` adds `vin` and lossless `vinHex`; successful `ReadMemory`
+ECU replies also include `function`. Failed ECU calls include the last
+`requestService`, `requestSubfunction`, `responseService`, and the ECU's
+`negativeResponseCode` when available. The browser preserves the function,
+service and NRC in the error text; kernel-write errors also identify the RAM
+address and byte count. No seed, key or positive-response data is captured in
+these diagnostic fields. `QueryInformation` adds `vin` and lossless `vinHex`; successful `ReadMemory`
 adds hex `data`. UDS replies include `ok`, `status`, `negativeResponseCode`,
 and hex `payload` (upstream payload excludes the positive response service
 byte). `GetFlashBlockMap` adds `blocks` with `id`, `address`, `length`, and
@@ -290,11 +295,16 @@ The workflow is:
 
 1. Verify the bundled kernel's size and SHA-256, then open a 500 kbit/s session
    with TX `0x7E0` / RX `0x7E8`.
-2. Call **ECU** `UnlockECU` and `EnableProgrammingMode`. If the programming
+2. Call **ECU** `UnlockECU`, `SuppressBroadcastMessages(true)`, then
+   `EnableProgrammingMode`. Stock E78 rejects preparation with NRC `0x22` if
+   broadcast suppression is skipped. A missing suppression acknowledgment is
+   tolerated for custom firmware, while explicit failures stop the workflow.
+   If the programming
    response times out during a bootloader reset, wait one second and proceed
    provisionally: every following RAM write must acknowledge success.
 3. Load the kernel using **ECU `WriteMemory`**, in tail-first, descending
-   2042-byte chunks. Start it using **ECU `ExecuteMemory`**. No UDS calls are
+   2042-byte chunks, with a conservative 1 ms minimum CAN frame separation
+   for the stock RAM loader. Start it using **ECU `ExecuteMemory`**. No UDS calls are
    made before the kernel's `0x99` ready response confirms successful execution.
 4. Read the full shadow block using an uncompressed UDS upload. Extract the
    eight-byte serial boot password, display it, and persist both password and
@@ -414,7 +424,8 @@ active instance halfway through it.
 
 At STmin=0 the driver fills a 32-frame TX queue and waits for TX-idle only at
 ISO-TP flow-control boundaries or the message end. This removes the previous
-one-RTOS-tick drain after **every CAN frame**. Nonzero STmin still waits for
+one-RTOS-tick drain after **every CAN frame** in kernel UDS transfers. Stock
+ECU RAM loading uses its separate conservative pacing floor. Nonzero STmin still waits for
 physical completion before the required separation time. The device honors
 flow-control block size and waits, preserving the target's transport limits.
 Actual bus utilization depends on the ECU's queue capacity, compression ratio,

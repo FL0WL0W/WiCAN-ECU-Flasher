@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { APIError, fromHex } from '../src/api.js'
 import { PROFILES, validateImage } from '../src/profiles.js'
-import { flashFirmware, hash, kernelWriteChunks, planFlash, validateBlockMap } from '../src/flash.js'
+import { flashFirmware, hash, kernelWriteChunks, loadKernel, planFlash, validateBlockMap } from '../src/flash.js'
 
 const storage = () => { const values = new Map(); return { getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, v) } }
 const kernel = new Uint8Array(4200).fill(0x55)
@@ -35,7 +35,8 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
         },
         ecu: {
             UnlockECU: async () => { events.push('unlock') },
-            EnableProgrammingMode: async () => { events.push('program'); if (programmingTimeout) throw new APIError('timeout', { errorCode: 2, httpStatus: 504 }) },
+            SuppressBroadcastMessages: async ({ suppress }) => { assert.equal(suppress, true); events.push('suppress') },
+            EnableProgrammingMode: async () => { assert.ok(events.includes('suppress')); events.push('program'); if (programmingTimeout) throw new APIError('timeout', { errorCode: 2, httpStatus: 504 }) },
             WriteMemory: async ({ address, data }) => { events.push(['ram', address, data.length]); if (failWrite) throw new Error('RAM failed') },
             ExecuteMemory: async () => { events.push('execute') }
         },
@@ -78,6 +79,8 @@ for (const type of ['E78', 'E92']) test(`${type}: full workflow backs up shadow 
     assert.equal(result.writtenBlocks, 2)
     assert.equal(result.backup.passwordAddress, 0x00FFFDD8)
     assert.equal(fromHex(result.backup.shadow).length, d.profile.shadow.length)
+    assert.ok(d.events.indexOf('unlock') < d.events.indexOf('suppress'))
+    assert.ok(d.events.indexOf('suppress') < d.events.indexOf('program'))
     assert.ok(d.events.indexOf('execute') < d.events.indexOf('shadow'))
     assert.ok(d.events.indexOf('backup') < d.events.indexOf('map'))
     assert.deepEqual(d.events.filter(e => Array.isArray(e) && e[0] === 'erase'), [['erase', 1], ['erase', 0]])
@@ -127,4 +130,22 @@ test('matching hashes skip erase and programming and still verify', async () => 
     assert.equal(result.skippedBlocks, d.image.length / 0x20000)
     assert.equal(d.events.some(e => Array.isArray(e) && e[0] === 'erase'), false)
     assert.equal(d.events.filter(e => e === 'map').length, 2)
+})
+
+test('optional broadcast acknowledgment timeout does not prevent a confirmed RAM load', async () => {
+    const d = device('E78')
+    d.api.ecu.SuppressBroadcastMessages = async () => {
+        d.events.push('suppress')
+        throw new APIError('No acknowledgment', { errorCode: 2, httpStatus: 504 })
+    }
+    await loadKernel(d.api,d.profile,kernel,()=>{},async()=>{})
+    assert.ok(d.events.indexOf('suppress') < d.events.indexOf('program'))
+    assert.ok(d.events.includes('execute'))
+})
+test('broadcast rejection stops before programming mode or RAM loading', async () => {
+    const d = device('E78')
+    d.api.ecu.SuppressBroadcastMessages = async () => { throw new APIError('Rejected', { errorCode: 3 }) }
+    await assert.rejects(loadKernel(d.api,d.profile,kernel,()=>{},async()=>{}),/Rejected/)
+    assert.equal(d.events.includes('program'),false)
+    assert.equal(d.events.includes('execute'),false)
 })

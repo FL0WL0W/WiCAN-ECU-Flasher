@@ -28,10 +28,18 @@ public:
     void delay(uint32_t ms);
     void reset();
     std::string failure;
+    uint32_t minimumSeparationUs = 0;
+    uint8_t lastRequestService = 0;
+    uint8_t lastRequestSubfunction = 0;
+    uint8_t lastResponseService = 0;
+    uint8_t negativeResponseCode = 0;
+    bool hasNegativeResponse = false;
+    void clearDiagnostics();
 private:
     void sendImpl(const void *data, size_t length);
     void delayImpl(uint32_t ms);
     void frame(const twai_message_t &message);
+    void deliver(const uint8_t *data, size_t length);
     void send(const uint8_t *data, size_t length, bool wait = true);
     CANBus &bus_;
     uint32_t rx_, tx_;
