@@ -6,7 +6,7 @@ import '../vendor/JavascriptUI/UI.css'
 import './styles.css'
 import WiCANAPI from './api.js'
 import { PROFILES, validateImage } from './profiles.js'
-import { flashFirmware } from './flash.js'
+import { flashFirmware, readFirmware } from './flash.js'
 
 const kernels = { E78: E78_KERNEL, E92: E92_KERNEL }
 const el = id => document.getElementById(id)
@@ -38,13 +38,11 @@ function button(label, parent, onClick, className = '') {
     return control
 }
 const browse = button('Browse files', 'browse-control', () => el('firmware-file').click(), 'secondary')
+const read = button('Read firmware', 'read-control', runRead, 'secondary')
 const flash = button('Flash firmware', 'flash-control', run, 'primary')
 button('Download backup', 'backup-control', () => {
     if (!backup) return
-    const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }))
-    const a = document.createElement('a'); a.href = url
-    a.download = `${backup.type}-shadow-${backup.savedAt.replace(/[:.]/g, '-')}.json`
-    a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
+    download(JSON.stringify(backup, null, 2), `${backup.type}-shadow-${backup.savedAt.replace(/[:.]/g, '-')}.json`, 'application/json')
 }, 'secondary')
 function disabled(button, value) { button.setAttribute('aria-disabled', String(value)); button.tabIndex = value ? -1 : 0 }
 function update() {
@@ -59,10 +57,10 @@ function update() {
             validateImage(type, { byteLength: file.size })
             valid = true
         }
-        el('file-validation').textContent = valid ? `${type} image ready · ${profile.imageSize / 0x100000} MiB full firmware` : `Select a full ${type} image to continue.`
+        el('file-validation').textContent = valid ? `${type} image ready · ${profile.imageSize / 0x100000} MiB full firmware` : `Select a full ${type} image to flash, or read firmware from the ECU.`
         el('file-validation').classList.remove('error')
     } catch (error) { el('file-validation').textContent = error.message; el('file-validation').classList.add('error') }
-    disabled(flash, busy || !valid); disabled(browse, busy)
+    disabled(flash, busy || !valid); disabled(read, busy); disabled(browse, busy)
     el('firmware-file').disabled = busy
     select.inert = busy; select.tabIndex = busy ? -1 : 0
     select.setAttribute('aria-disabled', String(busy))
@@ -87,15 +85,48 @@ function progress({ message, progress }) {
     el('progress').value = progress
     el('percent').textContent = `${Math.round(progress * 100)}%`
     el('status').textContent = message
-    const stage = progress < 0.14 ? 0 : progress < 0.17 ? 1 : progress < 0.92 ? 2 : 3
+    const stage = el('progress-panel').dataset.operation === 'read'
+        ? progress < 0.14 ? 0 : progress === 0.14 ? 1 : progress < 1 ? 2 : 3
+        : progress < 0.14 ? 0 : progress < 0.17 ? 1 : progress < 0.92 ? 2 : 3
     for (const [index, step] of [...el('steps').children].entries()) {
         step.classList.toggle('active', index === stage)
         step.classList.toggle('done', index < stage || progress === 1)
     }
 }
+function download(data, filename, type = 'application/octet-stream') {
+    const url = URL.createObjectURL(new Blob([data], { type }))
+    const a = document.createElement('a'); a.href = url; a.download = filename
+    document.body.append(a); a.click(); a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+function setSteps(operation) {
+    el('progress-panel').dataset.operation = operation
+    el('progress-title').textContent = operation === 'read' ? 'Read progress' : 'Flash progress'
+    const labels = operation === 'read'
+        ? ['Load kernel', 'Begin read', 'Read firmware', 'Download binary']
+        : ['Load kernel', 'Save shadow block', 'Flash changed blocks', 'Verify hashes']
+    for (const [i, step] of [...el('steps').children].entries()) step.textContent = labels[i]
+}
+async function runRead() {
+    if (busy) return
+    const type = select.value
+    setSteps('read')
+    busy = true; update(); el('progress-panel').hidden = false
+    el('status').classList.remove('error'); el('phase').textContent = 'Reading'
+    try {
+        const result = await readFirmware({ type, kernelMetadata: kernels[type], onProgress: progress })
+        download(result.image, `${type}-firmware-${result.savedAt.replace(/[:.]/g, '-')}.bin`)
+        el('phase').textContent = 'Read complete'
+    } catch (error) {
+        el('phase').textContent = 'Stopped'
+        el('status').textContent = `Read stopped: ${error.message}`
+        el('status').classList.add('error')
+    } finally { busy = false; update() }
+}
 async function run() {
     if (busy || flash.getAttribute('aria-disabled') === 'true') return
     const file = el('firmware-file').files[0], type = select.value
+    setSteps('flash')
     busy = true; update(); el('progress-panel').hidden = false
     el('status').classList.remove('error'); el('phase').textContent = 'Flashing'
     try {

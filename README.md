@@ -5,6 +5,17 @@ public operation in the pinned ECUService `IECUService` and `UDS` interfaces ove
 HTTP, and serves a webpack flashing application from MMROFS. The browser UI
 uses FL0WL0W/JavascriptUI and bundles the latest released E78 and E92 kernels.
 
+## Read firmware
+
+Select **E78** or **E92**, then click **Read firmware**; no input file is needed.
+The app unlocks the ECU, loads the bundled RAM kernel, and reads the entire
+firmware from address zero: **3 MiB for E78**, **4 MiB for E92**. Progress shows
+bytes received. Once every byte is received and the transfer finishes, the browser
+automatically downloads a timestamped `E78-firmware-….bin` or `E92-firmware-….bin`.
+An incomplete or failed read does not download a partial file. Known ECC holes
+are returned as `FF` by the kernel. Reading does not erase or program flash.
+Power-cycle the ECU afterwards to restart its firmware.
+
 ## Build
 
 Requires ESP-IDF **5.5.x** (validated with 5.5.2), CMake **3.30+**, Python 3,

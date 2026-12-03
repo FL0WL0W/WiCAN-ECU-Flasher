@@ -6,3 +6,5 @@
 .ui.select .ui.selected::after{content:"";flex-shrink:0}
 .ui.select .ui.selected{padding:10px 15px;min-height:47px}
 .ui.context-menu .selectoption{padding:10px 12px}
+
+.firmware-actions{display:flex;gap:12px;flex-wrap:wrap}@media(max-width:600px){.firmware-actions{flex-direction:column}.firmware-actions .action{width:100%}}

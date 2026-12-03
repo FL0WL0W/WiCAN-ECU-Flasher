@@ -1,6 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import WiCANAPI, { APIError, toHex } from './api.js'
-import { validateImage } from './profiles.js'
+import { PROFILES, validateImage } from './profiles.js'
 
 // Pure JavaScript SHA-256 also works on the WiCAN's plain HTTP origin, where
 // browsers do not expose crypto.subtle. Hashes match the kernels' ECC masking.
@@ -48,25 +48,9 @@ export async function loadKernel(api, profile, kernel, report, wait = sleep) {
 
 export async function backupShadow(api, profile, { storage, onBackup = () => {}, now = () => new Date() } = {}) {
     const { address, length, passwordOffset } = profile.shadow
-    const shadow = new Uint8Array(length)
-    let offset = 0, sequence = 1
-    await api.uds.RequestUpload({ address, size: length, dataFormatIdentifier: 0 })
-    try {
-        while (offset < length) {
-            const { payload } = await api.uds.TransferData({ blockSequenceCounter: sequence })
-            if (!(payload instanceof Uint8Array) || payload.length < 2 || payload[0] !== sequence || payload.length - 1 > length - offset)
-                throw new Error('Incomplete or invalid shadow block response; flashing stopped')
-            shadow.set(payload.subarray(1), offset)
-            offset += payload.length - 1
-            sequence = (sequence + 1) & 255
-        }
-        await api.uds.RequestTransferExit()
-    } catch (error) {
-        await api.uds.RequestTransferExit().catch(() => {})
-        throw error
-    }
+    const shadow = await uploadMemory(api, address, length, { label: 'shadow block' })
     const passwordBytes = shadow.subarray(passwordOffset, passwordOffset + 8)
-    if (passwordBytes.length !== 8 || offset !== length) throw new Error('Incomplete shadow password; flashing stopped')
+    if (passwordBytes.length !== 8) throw new Error('Incomplete shadow password; flashing stopped')
     const backup = { type: profile.type, address, length, passwordAddress: address + passwordOffset,
         password: toHex(passwordBytes).toUpperCase(), shadow: toHex(shadow), savedAt: now().toISOString() }
     // Reveal the recovery value even if persistence fails, but never erase until
@@ -123,11 +107,7 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
     onProgress = () => {}, onBackup = () => {}, wait = sleep }) {
     const profile = validateImage(type, image)
     onProgress({ message: 'Checking bundled kernel', progress: 0 })
-    const response = await fetchImpl(`${baseURL}/${kernelMetadata.path}`, { cache: 'no-store' })
-    if (!response.ok) throw new Error(`Unable to load bundled kernel: HTTP ${response.status}`)
-    const kernel = new Uint8Array(await response.arrayBuffer())
-    if (!kernel.length || kernel.length > profile.kernelMaxSize || kernel.length !== kernelMetadata.size || hash(kernel) !== kernelMetadata.sha256)
-        throw new Error('Bundled kernel size or SHA-256 check failed')
+    const kernel = await fetchKernel(profile, kernelMetadata, fetchImpl, baseURL)
     const api = apiFactory({ baseURL, type, baudRate: 500000, txId: 0x7E0, rxId: 0x7E8, fetchImpl })
     const report = (message, progress) => onProgress({ message, progress })
     let failure
@@ -168,6 +148,72 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
         try { await api.Close() }
         catch (error) {
             if (!failure) report(`Firmware verified, but session cleanup failed: ${error.message}`, 1)
+        }
+    }
+}
+
+async function fetchKernel(profile, kernelMetadata, fetchImpl, baseURL) {
+    const response = await fetchImpl(`${baseURL}/${kernelMetadata.path}`, { cache: 'no-store' })
+    if (!response.ok) throw new Error(`Unable to load bundled kernel: HTTP ${response.status}`)
+    const kernel = new Uint8Array(await response.arrayBuffer())
+    if (!kernel.length || kernel.length > profile.kernelMaxSize || kernel.length !== kernelMetadata.size || hash(kernel) !== kernelMetadata.sha256)
+        throw new Error('Bundled kernel size or SHA-256 check failed')
+    return kernel
+}
+
+/** Read exactly the requested range. Reject truncated, duplicated, or oversized
+ * responses; never return a partial image as a successful firmware download. */
+export async function uploadMemory(api, address, length, { label = 'firmware', onChunk = () => {} } = {}) {
+    const image = new Uint8Array(length)
+    let offset = 0, sequence = 1
+    await api.uds.RequestUpload({ address, size: length, dataFormatIdentifier: 0 })
+    try {
+        while (offset < length) {
+            const { payload } = await api.uds.TransferData({ blockSequenceCounter: sequence })
+            if (!(payload instanceof Uint8Array) || payload.length < 2 || payload[0] !== sequence || payload.length - 1 > length - offset)
+                throw new Error(`Incomplete or invalid ${label} response at ${hex(address + offset)}`)
+            image.set(payload.subarray(1), offset)
+            offset += payload.length - 1
+            sequence = (sequence + 1) & 255
+            onChunk(offset, length)
+        }
+        await api.uds.RequestTransferExit()
+    } catch (error) {
+        await api.uds.RequestTransferExit().catch(() => {})
+        throw error
+    }
+    return image
+}
+
+/** Full firmware read using the same stock ECU loader as flashing. No flash
+ * erase or download/programming requests are issued. */
+export async function readFirmware({ type, kernelMetadata, fetchImpl = globalThis.fetch,
+    apiFactory = options => new WiCANAPI(options), baseURL = '',
+    onProgress = () => {}, wait = sleep }) {
+    const profile = PROFILES[type]
+    if (!profile) throw new Error('Select E78 or E92')
+    const report = (message, progress) => onProgress({ message, progress })
+    report('Checking bundled kernel', 0)
+    const kernel = await fetchKernel(profile, kernelMetadata, fetchImpl, baseURL)
+    const api = apiFactory({ baseURL, type, baudRate: 500000, txId: 0x7E0, rxId: 0x7E8, fetchImpl })
+    let failure
+    try {
+        await api.ready
+        await loadKernel(api, profile, kernel, report, wait)
+        report(`Reading ${type} firmware`, 0.14)
+        const image = await uploadMemory(api, 0, profile.imageSize, {
+            onChunk(bytes, total) {
+                report(`Reading ${type} firmware · ${bytes.toLocaleString()} / ${total.toLocaleString()} bytes`,
+                    0.14 + 0.8 * bytes / total)
+            }
+        })
+        report('Firmware read complete. Downloading binary. Power-cycle the ECU to start the firmware.', 1)
+        return { type, image, savedAt: new Date().toISOString() }
+    } catch (error) { failure = error; throw error }
+    finally {
+        try { await api.Close() }
+        catch (error) {
+            if (!failure) report(`Firmware read complete, but session cleanup failed: ${error.message}`, 1)
         }
     }
 }
