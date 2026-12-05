@@ -3,7 +3,7 @@ const { createHash } = require('node:crypto')
 // Resolve once per webpack invocation, including webpack-dev-server/watch.
 module.exports = class ReleaseAssetPlugin {
     static async download(url, { assetName, outputPath = assetName,
-        manifestPath = `${outputPath}.json`, define, maxSize = Infinity }) {
+        manifestPath = `${outputPath}.json`, define, maxSize = Infinity, metadata = {} }) {
         const endpoint = new URL(url)
         if(endpoint.hostname === 'github.com') {
             const [owner, repository] = endpoint.pathname.split('/').filter(Boolean)
@@ -29,7 +29,7 @@ module.exports = class ReleaseAssetPlugin {
         if(asset.digest && asset.digest !== `sha256:${sha256}`)
             throw new Error(`Release checksum does not match ${assetName}`)
         return new ReleaseAssetPlugin(bytes, {
-            path: outputPath, version: release.tag_name,
+            ...metadata, path: outputPath, version: release.tag_name,
             releaseURL: release.html_url, sha256, size: bytes.length
         }, { define, manifestPath })
     }

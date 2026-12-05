@@ -8,10 +8,17 @@ import WiCANAPI from './api.js'
 import { PROFILES, validateImage } from './profiles.js'
 import { flashFirmware, readFirmware } from './flash.js'
 
-const kernels = { E78: E78_KERNEL, E92: E92_KERNEL }
+const kernels = { E38: MPC561_KERNEL, E78: E78_KERNEL, E92: E92_KERNEL }
 const el = id => document.getElementById(id)
+// Developer-console override, deliberately reset on every page load.
+window.forceWriteEntire = false
 let busy = false, backup = null
-const select = new UISelection({ options: [{ name: 'E78', value: 'E78' }, { name: 'E92', value: 'E92' }], value: 'E78', selectHidden: true })
+let selectedType = 'E78'
+try {
+    const savedType = localStorage.getItem('WiCAN.SelectedECU')
+    if (Object.hasOwn(PROFILES, savedType)) selectedType = savedType
+} catch { /* ECU selection still works when browser storage is unavailable. */ }
+const select = new UISelection({ options: Object.keys(PROFILES).map(type => ({ name: type, value: type })), value: selectedType, selectHidden: true })
 select.id = 'ecu-type'; select.setAttribute('role', 'combobox'); select.setAttribute('aria-labelledby', 'ecu-label')
 select.setAttribute('aria-haspopup', 'listbox'); select.setAttribute('aria-expanded', 'false'); select.tabIndex = 0
 select.contextMenu.setAttribute('role', 'listbox')
@@ -20,7 +27,9 @@ select.selectedElement.addEventListener('click', () => { if (!busy) select.setAt
 select.addEventListener('keydown', event => {
     if (busy) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault(); select.value = select.value === 'E78' ? 'E92' : 'E78'
+        event.preventDefault()
+        const types = Object.keys(PROFILES), direction = event.key === 'ArrowDown' ? 1 : -1
+        select.value = types[(types.indexOf(select.value) + direction + types.length) % types.length]
     } else if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault(); select.contextMenu.show(); select.setAttribute('aria-expanded', 'true')
     } else if (event.key === 'Escape') select.contextMenu.hide()
@@ -47,26 +56,31 @@ button('Download backup', 'backup-control', () => {
 function disabled(button, value) { button.setAttribute('aria-disabled', String(value)); button.tabIndex = value ? -1 : 0 }
 function update() {
     const type = select.value, profile = PROFILES[type], kernel = kernels[type], file = el('firmware-file').files[0]
-    el('kernel-info').textContent = `Bundled kernel ${kernel.version} · ${kernel.size.toLocaleString()} bytes`
+    el('kernel-info').textContent = `Bundled kernel ${kernel.version} · ${kernel.size.toLocaleString()} bytes${profile.readOnly ? ` · ${profile.imageSize / 0x100000} MiB firmware read only` : ''}`
+    el('firmware-field').hidden = Boolean(profile.readOnly)
+    read.label = 'Read firmware'
     el('file-size').textContent = file ? `${file.size.toLocaleString()} bytes · .bin` : `Full ${profile.imageSize / 0x100000} MiB binary · .bin`
     el('file-name').textContent = file?.name || 'Choose a firmware image'
     let valid = false
     try {
-        if (file) {
+        if (file && !profile.readOnly) {
             if (!/\.bin$/i.test(file.name)) throw new Error('Choose a .bin firmware image.')
             validateImage(type, { byteLength: file.size })
             valid = true
         }
-        el('file-validation').textContent = valid ? `${type} image ready · ${profile.imageSize / 0x100000} MiB full firmware` : `Select a full ${type} image to flash, or read firmware from the ECU.`
+        el('file-validation').textContent = profile.readOnly ? 'E38 firmware read only; flashing is not available.' : valid ? `${type} image ready · ${profile.imageSize / 0x100000} MiB full firmware` : `Select a full ${type} image to flash, or read firmware from the ECU.`
         el('file-validation').classList.remove('error')
     } catch (error) { el('file-validation').textContent = error.message; el('file-validation').classList.add('error') }
-    disabled(flash, busy || !valid); disabled(read, busy); disabled(browse, busy)
+    disabled(flash, busy || !valid); disabled(read, busy); disabled(browse, busy || Boolean(profile.readOnly))
     el('firmware-file').disabled = busy
     select.inert = busy; select.tabIndex = busy ? -1 : 0
     select.setAttribute('aria-disabled', String(busy))
     if (busy) select.contextMenu.hide()
 }
-select.addEventListener('change', update)
+select.addEventListener('change', () => {
+    try { localStorage.setItem('WiCAN.SelectedECU', select.value) } catch { /* Keep selection usable without persistence. */ }
+    update()
+})
 el('firmware-file').addEventListener('change', update)
 window.addEventListener('beforeunload', event => { if (busy) { event.preventDefault(); event.returnValue = '' } })
 function showBackup(value) {
@@ -104,7 +118,7 @@ function setSteps(operation) {
     el('progress-title').textContent = operation === 'read' ? 'Read progress' : 'Flash progress'
     const labels = operation === 'read'
         ? ['Load kernel', 'Begin read', 'Read firmware', 'Download binary']
-        : ['Load kernel', 'Save shadow block', 'Flash changed blocks', 'Verify hashes']
+        : ['Load kernel', PROFILES[select.value].shadow ? 'Save shadow block' : 'Read sector hashes', 'Flash changed blocks', 'Verify hashes']
     for (const [i, step] of [...el('steps').children].entries()) step.textContent = labels[i]
 }
 async function runRead() {
@@ -115,7 +129,7 @@ async function runRead() {
     el('status').classList.remove('error'); el('phase').textContent = 'Reading'
     try {
         const result = await readFirmware({ type, kernelMetadata: kernels[type], onProgress: progress })
-        download(result.image, `${type}-firmware-${result.savedAt.replace(/[:.]/g, '-')}.bin`)
+        download(result.image, `${type}-${result.memory}-${result.savedAt.replace(/[:.]/g, '-')}.bin`)
         el('phase').textContent = 'Read complete'
     } catch (error) {
         el('phase').textContent = 'Stopped'
@@ -131,9 +145,10 @@ async function run() {
     el('status').classList.remove('error'); el('phase').textContent = 'Flashing'
     try {
         const image = new Uint8Array(await file.arrayBuffer())
-        const result = await flashFirmware({ type, image, kernelMetadata: kernels[type], onProgress: progress, onBackup: showBackup })
+        const result = await flashFirmware({ type, image, kernelMetadata: kernels[type], onProgress: progress, onBackup: showBackup,
+            forceWriteEntire: window.forceWriteEntire === true })
         el('phase').textContent = 'Verified'
-        el('backup-state').textContent = 'Saved'
+        el('backup-state').textContent = result.backup ? 'Saved' : 'Not applicable'
         el('status').textContent += ` ${result.writtenBlocks} blocks written, ${result.skippedBlocks} unchanged.`
     } catch (error) {
         el('phase').textContent = 'Stopped'

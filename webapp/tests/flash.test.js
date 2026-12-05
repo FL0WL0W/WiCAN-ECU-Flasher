@@ -13,16 +13,21 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
     const image = new Uint8Array(profile.imageSize)
     for (let i = 0; i < image.length; ++i) image[i] = i % 251
     const current = image.slice(); if (!matches) { current[0] ^= 1; current[0x20000] ^= 1 }
-    const shadow = new Uint8Array(profile.shadow.length).fill(0xA5)
-    shadow.set([1, 2, 3, 4, 5, 6, 7, 8], profile.shadow.passwordOffset)
+    const shadow = new Uint8Array(profile.shadow?.length ?? 0).fill(0xA5)
+    if (profile.shadow) shadow.set([1, 2, 3, 4, 5, 6, 7, 8], profile.shadow.passwordOffset)
     let mode, readOffset = 0, maps = 0, hasBackup = false, transferCount = 0
-    const regions = Array.from({ length: image.length / 0x20000 }, (_, id) => ({ id, address: id * 0x20000, length: 0x20000 }))
+    let address = 0
+    const regions = type === 'E38' ? Array.from({ length: 46 }, (_, id) => {
+        const block = { id, address, length: id < 8 || id >= 38 ? 0x2000 : 0x10000 }
+        address += block.length
+        return block
+    }) : Array.from({ length: image.length / 0x20000 }, (_, id) => ({ id, address: id * 0x20000, length: 0x20000 }))
     const blockMap = () => regions.map(block => ({ ...block, sha256: hash(planFlashBytes(current, block, profile)) }))
     const api = {
         ready: Promise.resolve(),
         Close: async () => { events.push('close') },
         FlashBlock: async ({ blockId, address, data }) => {
-            assert.ok(hasBackup)
+            assert.equal(hasBackup, Boolean(profile.shadow))
             assert.equal(events.filter(e => e === 'map').length, 1)
             const block = regions.find(b => b.id === blockId)
             assert.equal(address, block.address); assert.equal(data.length, block.length)
@@ -55,7 +60,7 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
             },
             RequestTransferExit: async () => { events.push(mode === 'upload' ? 'shadow-exit' : 'transfer-exit'); mode = null; return {} },
             GetFlashBlockMap: async () => {
-                assert.ok(hasBackup); events.push('map'); maps++
+                assert.equal(hasBackup, Boolean(profile.shadow)); events.push('map'); maps++
                 const blocks = blockMap()
                 if (badVerification && maps > 1) blocks[0].sha256 = '0'.repeat(64)
                 return { blocks }
@@ -148,4 +153,80 @@ test('broadcast rejection stops before programming mode or RAM loading', async (
     await assert.rejects(loadKernel(d.api,d.profile,kernel,()=>{},async()=>{}),/Rejected/)
     assert.equal(d.events.includes('program'),false)
     assert.equal(d.events.includes('execute'),false)
+})
+
+for (const type of Object.keys(PROFILES)) test(`${type}: programming-session NRC 0x22 continues through RAM load and kernel execution`, async () => {
+    const d = device(type)
+    d.api.ecu.EnableProgrammingMode = async () => {
+        d.events.push('program')
+        throw new APIError('Conditions not correct', { errorCode: 3, requestService: 0x10, negativeResponseCode: 0x22 })
+    }
+    await loadKernel(d.api,d.profile,kernel,()=>{},async()=>assert.fail('No reset timeout to wait for'))
+    assert.ok(d.events.indexOf('program') < d.events.findIndex(e => Array.isArray(e) && e[0] === 'ram'))
+    assert.ok(d.events.includes('execute'))
+})
+for (const [service, nrc] of [[0x10,0x33],[0xA5,0x22]]) test(`programming rejection ${service.toString(16)}/${nrc.toString(16)} still stops before RAM loading`, async () => {
+    const d = device('E78')
+    d.api.ecu.EnableProgrammingMode = async () => {
+        throw new APIError('Rejected', { errorCode: 3, requestService: service, negativeResponseCode: nrc })
+    }
+    await assert.rejects(loadKernel(d.api,d.profile,kernel,()=>{},async()=>{}),/Rejected/)
+    assert.equal(d.events.some(e => Array.isArray(e) && e[0] === 'ram'),false)
+    assert.equal(d.events.includes('execute'),false)
+})
+test('RAM failure after ignored programming-session NRC 0x22 still stops execution', async () => {
+    const d = device('E78', { failWrite: true })
+    d.api.ecu.EnableProgrammingMode = async () => {
+        throw new APIError('Conditions not correct', { errorCode: 3, requestService: 0x10, negativeResponseCode: 0x22 })
+    }
+    await assert.rejects(loadKernel(d.api,d.profile,kernel,()=>{},async()=>{}),/RAM failed/)
+    assert.equal(d.events.includes('execute'),false)
+})
+
+const e38Metadata = { ...metadata, loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000 }
+for (const type of Object.keys(PROFILES)) test(`${type}: forceWriteEntire rewrites every matching sector in descending order and verifies`, async () => {
+    const d = device(type, { matches: true })
+    const result = await flashFirmware({ type, image: d.image, kernelMetadata: type === 'E38' ? e38Metadata : metadata,
+        fetchImpl: kernelFetch, apiFactory: () => d.api, storage: storage(), onBackup: d.onBackup,
+        wait: async () => {}, forceWriteEntire: true })
+    const blocks = type === 'E38' ? 46 : d.image.length / 0x20000
+    assert.equal(result.writtenBlocks, blocks)
+    assert.equal(result.skippedBlocks, 0)
+    assert.deepEqual(d.events.filter(e => Array.isArray(e) && e[0] === 'erase'),
+        Array.from({ length: blocks }, (_, i) => ['erase', blocks-1-i]))
+    assert.equal(d.events.filter(e => e === 'map').length, 2)
+    if (d.profile.shadow) assert.ok(d.events.indexOf('backup') < d.events.findIndex(e => Array.isArray(e) && e[0] === 'erase'))
+    assert.equal(d.events.at(-1), 'close')
+})
+test('forceWriteEntire retains final hash verification failures', async () => {
+    const d = device('E38', { matches: true, badVerification: true })
+    await assert.rejects(flashFirmware({ type: 'E38', image: d.image, kernelMetadata: e38Metadata,
+        fetchImpl: kernelFetch, apiFactory: () => d.api, wait: async () => {}, forceWriteEntire: true }), /Verification failed/)
+    assert.equal(d.events.at(-1), 'close')
+})
+test('E38 flashes changed sectors with boot sectors last, verifies all 46, and requires no shadow backup', async () => {
+    const d = device('E38')
+    const result = await flashFirmware({ type: 'E38', image: d.image, kernelMetadata: e38Metadata,
+        fetchImpl: kernelFetch, apiFactory: () => d.api, storage: undefined,
+        onBackup: () => assert.fail('E38 has no shadow block'), wait: async () => {} })
+    assert.equal(result.writtenBlocks, 2)
+    assert.equal(result.skippedBlocks, 44)
+    assert.equal(result.backup, undefined)
+    assert.ok(d.events.indexOf('execute') < d.events.indexOf('map'))
+    assert.equal(d.events.includes('shadow'), false)
+    assert.deepEqual(d.events.filter(e => Array.isArray(e) && e[0] === 'erase'), [['erase', 9], ['erase', 0]])
+    assert.equal(d.events.filter(e => e === 'map').length, 2)
+    assert.equal(d.events.at(-1), 'close')
+})
+test('E38 rejects incomplete images and incorrect kernel layouts before opening a session', async () => {
+    const options = { type: 'E38', image: new Uint8Array(0x200000), kernelMetadata: e38Metadata,
+        fetchImpl: kernelFetch, apiFactory: () => assert.fail('must not open') }
+    await assert.rejects(flashFirmware({ ...options, image: new Uint8Array(0x100000) }), /full 2 MiB/)
+    await assert.rejects(flashFirmware({ ...options, kernelMetadata: { ...e38Metadata, entryAddress: 0 } }), /memory layout/)
+})
+test('E38 reports sector hash verification failures and closes the session', async () => {
+    const d = device('E38', { badVerification: true })
+    await assert.rejects(flashFirmware({ type: 'E38', image: d.image, kernelMetadata: e38Metadata,
+        fetchImpl: kernelFetch, apiFactory: () => d.api, wait: async () => {} }), /Verification failed/)
+    assert.equal(d.events.at(-1), 'close')
 })

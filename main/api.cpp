@@ -494,8 +494,8 @@ esp_err_t handle(httpd_req_t *req) {
             auto length = a.u32("length");
             if (!length || length > 0x100000 || length % 8 || req->content_len != length)
                 bad("binary body must equal a complete aligned flash block, at most 1 MiB");
-            if (s.type != "E78" && s.type != "E92") bad("block streaming requires E78 or E92");
-            auto limit = s.type == "E78" ? 0x300000u : 0x400000u;
+            if (s.type != "E38" && s.type != "E78" && s.type != "E92") bad("block streaming requires E38, E78, or E92");
+            auto limit = s.type == "E38" ? 0x200000u : s.type == "E78" ? 0x300000u : 0x400000u;
             if (uint64_t(address) + length > limit) bad("flash block outside ECU firmware address space");
             auto block = std::find_if(s.flashBlocks.begin(), s.flashBlocks.end(), [&](const auto &b) {
                 return b.id == blockId && b.address == address && b.length == length;

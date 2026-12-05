@@ -21,12 +21,18 @@
   (https://github.com/FL0WL0W/EFIGenieEditor). The gzip configuration follows
   that project's CompressionPlugin + Zopfli setup. npm dependency versions
   and integrity values are recorded in `webapp/package-lock.json`.
-- Kernel binaries are downloaded at build time from the latest GitHub releases:
-  https://github.com/FL0WL0W/KernelMPC5566 and
-  https://github.com/FL0WL0W/KernelMPC5674F . Each emitted manifest records its
-  version, original release URL, byte size and SHA-256. GitHub asset digests
-  are verified when supplied by the release API.
+- The E92 kernel is downloaded at build time from the latest release of
+  https://github.com/FL0WL0W/KernelMPC5674F . Its manifest records the version,
+  release URL, byte size and SHA-256; GitHub asset digests are verified when supplied.
+- The E78 kernel is downloaded at build time from the latest release of
+  https://github.com/FL0WL0W/KernelMPC5566 (GPL-3.0). Its generated manifest
+  records the version, release URL, size and SHA-256.
 - E92 shadow layout: NXP MPC5674F reference manual and NXP's
   [reference manual, section 8.5.2](https://www.nxp.com/docs/pcn_attachments/16708_MPC5674RM_Rev7.pdf#page=298)
   identify the eight-byte serial password at `0x00FFFDD8`. The kernel exposes
   Flash A shadow at `0x00FFC000`, so the password offset is `0x3DD8`.
+- The E38 kernel is downloaded at build time from the latest release of
+  https://github.com/FL0WL0W/KernelMPC561 (derived from KernelMPC5566, GPL-3.0).
+  Its generated `MPC561.json` records the release version, URL, size, SHA-256,
+  entry/load address and RAM allocation. The build verifies the downloaded binary
+  before emitting browser assets, including GitHub's digest when supplied.

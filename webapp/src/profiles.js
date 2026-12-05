@@ -1,4 +1,8 @@
 export const PROFILES = Object.freeze({
+    E38: Object.freeze({
+        type: 'E38', imageSize: 0x200000, readAddress: 0x00000000, eccHoles: [],
+        kernelAddress: 0x00240000, kernelMaxSize: 0x20000, kernelRamSize: 0x20000
+    }),
     E78: Object.freeze({
         type: 'E78', imageSize: 0x300000, kernelAddress: 0x40014000, kernelMaxSize: 0xC000,
         shadow: { address: 0x00FFFC00, length: 0x400, passwordOffset: 0x1D8 },
@@ -13,7 +17,8 @@ export const PROFILES = Object.freeze({
 })
 export function validateImage(type, bytes) {
     const profile = PROFILES[type]
-    if (!profile) throw new Error('Select E78 or E92')
+    if (!profile) throw new Error('Select E38, E78, or E92')
+    if (profile.readOnly) throw new Error(`${type} supports firmware reads only; flashing is not available`)
     if (bytes.byteLength !== profile.imageSize)
         throw new Error(`${type} requires a full ${profile.imageSize / 0x100000} MiB .bin image (${profile.imageSize.toLocaleString('en-US')} bytes)`)
     return profile

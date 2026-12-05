@@ -11,7 +11,13 @@ module.exports = async (env, argv) => {
     const kernels = await Promise.all([
         ReleaseAssetPlugin.download('https://github.com/FL0WL0W/KernelMPC5566', {
             assetName: 'Kernel-E78.bin', outputPath: 'kernels/Kernel-E78.bin',
-            manifestPath: 'kernels/E78.json', define: 'E78_KERNEL', maxSize: 0xC000
+            manifestPath: 'kernels/E78.json', define: 'E78_KERNEL', maxSize: 0xC000,
+            metadata: { loadAddress: 0x40014000, entryAddress: 0x40014000 }
+        }),
+        ReleaseAssetPlugin.download('https://github.com/FL0WL0W/KernelMPC561', {
+            assetName: 'Kernel-E38.bin', outputPath: 'kernels/Kernel-E38.bin',
+            manifestPath: 'kernels/MPC561.json', define: 'MPC561_KERNEL', maxSize: 0x20000,
+            metadata: { loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000, readOnly: false }
         }),
         ReleaseAssetPlugin.download('https://github.com/FL0WL0W/KernelMPC5674F', {
             assetName: 'Kernel-E92.bin', outputPath: 'kernels/Kernel-E92.bin',

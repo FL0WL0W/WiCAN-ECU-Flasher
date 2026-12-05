@@ -189,6 +189,22 @@ int main() {
     assert(cJSON_GetObjectItem(streamedJson.get(),"bytes")->valueint==8);
     assert(cJSON_GetObjectItem(streamedJson.get(),"transfers")->valueint==1);
     assert(cJSON_IsTrue(cJSON_GetObjectItem(streamedJson.get(),"compressed")));
+    // E38 uses the same streaming protocol with a 2 MiB firmware limit.
+    auto e38Opened=response(request("/api/open",R"({"type":"E38","baudRate":500000})"));
+    std::string e38Id=cJSON_GetObjectItem(e38Opened.get(),"instanceId")->valuestring;
+    auto e38Prefix="/api/instances/"+e38Id;
+    auto e38Sent=fake::tx.size();
+    assert(binaryRequestTest(e38Prefix+"/flash/block?blockId=0&address=0x200000&length=8",std::string(8,char(0xa5))).status=="400 Bad Request");
+    assert(binaryRequestTest(e38Prefix+"/flash/block?blockId=0&address=0&length=8",std::string(8,char(0xa5))).status=="409 Conflict");
+    assert(fake::tx.size()==e38Sent);
+    instances.back()->flashBlocks.push_back(testBlock);
+    auto e38Streamed=binaryRequestTest(e38Prefix+"/flash/block?blockId=0&address=0&length=8",std::string(8,char(0xa5)));
+    assert(e38Streamed.status=="200 OK");
+    assert(cJSON_GetObjectItem(response(e38Streamed).get(),"bytes")->valueint==8);
+    assert(request("/api/close","{\"instanceId\":\""+e38Id+"\"}").status=="200 OK");
+    auto gmOpened=response(request("/api/open",R"({"type":"GMCAN","baudRate":500000})"));
+    std::string gmId=cJSON_GetObjectItem(gmOpened.get(),"instanceId")->valuestring;
+    assert(binaryRequestTest("/api/instances/"+gmId+"/flash/block?blockId=0&address=0&length=8",std::string(8,char(0xa5))).status=="400 Bad Request");
     fake::onTransmit={};
     second=transferId;
     assert(request("/api/close","{\"instanceId\":\""+second+"\"}").status=="200 OK");

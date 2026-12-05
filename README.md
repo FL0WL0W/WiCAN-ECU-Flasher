@@ -3,7 +3,7 @@
 ESP-IDF firmware for the **MeatPi WiCAN OBD/USB (ESP32-C3)**. It exposes every
 public operation in the pinned ECUService `IECUService` and `UDS` interfaces over
 HTTP, and serves a webpack flashing application from MMROFS. The browser UI
-uses FL0WL0W/JavascriptUI and bundles the latest released E78 and E92 kernels.
+uses FL0WL0W/JavascriptUI and bundles the latest released E38, E78, and E92 kernels.
 
 ## Read firmware
 
@@ -15,6 +15,35 @@ automatically downloads a timestamped `E78-firmware-….bin` or `E92-firmware-�
 An incomplete or failed read does not download a partial file. Known ECC holes
 are returned as `FF` by the kernel. Reading does not erase or program flash.
 Power-cycle the ECU afterwards to restart its firmware.
+
+## E38 kernel
+
+Select **E38**, then **Read firmware** to unlock with the existing E38 seed/key
+service, load the MPC561 kernel, wait for its `0x99` ready response, and read
+**2 MiB of external flash at `0x00000000`–`0x001FFFFF`**. The browser downloads
+`E38-firmware-<timestamp>.bin`. To flash, select a full 2 MiB E38 image and
+choose **Flash firmware**. The GUI compares all 46 sector hashes, programs only
+changed sectors in descending address order, and verifies every sector afterward.
+E38 uses external flash without the E78/E92 shadow-block backup step or ECC holes.
+
+The kernel is linked at **`0x00240000`**, with its entry at the same address,
+in the board's 128 KiB external RAM. Flash read size and kernel RAM size are
+independent. The supplied E38 bootloader configures flash CS0 with
+`BR0 = 0x00000109`, `OR0 = 0xFFE00020`, and RAM CS2 with
+`BR2 = 0x00240823`, `OR2 = 0xFFFE0000`.
+The kernel also permits reads of external RAM and internal RAM; the GUI's E38
+read operation requests only the flash range. Unmapped reads return `FF`.
+Startup disables USIU-initiated bursts and instruction show cycles. The inherited
+40 MHz clock assumption still needs bench verification. Startup disables interrupts;
+the kernel polls the internal and ON-device watchdogs every 3 ms.
+
+Webpack downloads `Kernel-E38.bin` from the latest release of
+[KernelMPC561](https://github.com/FL0WL0W/KernelMPC561), verifies its size and
+SHA-256, and emits it with `kernels/MPC561.json` into the browser assets.
+If the linked RAM layout changes, update the download metadata in
+`webapp/webpack.config.cjs` and the E38 RAM fields in `webapp/src/profiles.js`
+together. The client rejects a manifest whose memory layout disagrees with the
+selected E38 profile before opening a CAN session.
 
 ## Build
 
@@ -297,6 +326,13 @@ curl --fail-with-body -sS -X POST "$BASE/api/close" \
 
 ## Browser application
 
+Developer-console override: set `window.forceWriteEntire = true` before starting
+a flash to rewrite every firmware sector, including sectors whose hashes match.
+This applies to E38/E78/E92, retains descending sector order, shadow backups
+where applicable, and final hash verification. There is no GUI control. The
+flag defaults to `false` on every page load and is never saved to browser storage;
+set it to `false` or refresh the page to restore changed-sector-only flashing.
+
 Open **http://192.168.4.1** after uploading `build/storage.bin`. Select E78 or
 E92, choose a full `.bin` image, and press **Flash firmware**. E78 requires
 exactly **3 MiB / 3,145,728 bytes**; E92 requires **4 MiB / 4,194,304 bytes**.
@@ -313,6 +349,8 @@ The workflow is:
    If the programming
    response times out during a bootloader reset, wait one second and proceed
    provisionally: every following RAM write must acknowledge success.
+   For every ECU profile, programming-session service `0x10` returning NRC
+   `0x22` also permits continuing to RAM loading. Other rejections still stop.
 3. Load the kernel using **ECU `WriteMemory`**, in tail-first, descending
    2042-byte chunks, with a conservative 1 ms minimum CAN frame separation
    for the stock RAM loader. Start it using **ECU `ExecuteMemory`**. No UDS calls are
@@ -348,11 +386,12 @@ are never erased or programmed by this workflow. Backups are stored under
 as hex, its password, target type, addresses, and timestamp in JSON. Backups
 remain available after reloading the page on the same browser origin.
 
-The current release manifests are generated in `webapp/dist/kernels/`. Each
-build resolves `/releases/latest` on KernelMPC5566 and KernelMPC5674F, validates
-its binary, and bundles the bytes and metadata. Flashing requires no internet
-connection. SHA-256 runs in JavaScript so it works on WiCAN's plain HTTP
-origin without requiring `crypto.subtle`.
+The kernel manifests are generated in `webapp/dist/kernels/`. Each build resolves
+`/releases/latest` for KernelMPC561 (E38), KernelMPC5566 (E78), and KernelMPC5674F
+(E92), then downloads and validates the matching `Kernel-E38.bin`,
+`Kernel-E78.bin`, and `Kernel-E92.bin` assets. Manifests record the release version,
+URL, size, and SHA-256. Flashing requires no internet connection. SHA-256 runs in
+JavaScript so it works on WiCAN's plain HTTP origin without requiring `crypto.subtle`.
 
 ### JavaScript API client
 
@@ -458,7 +497,7 @@ WICAN_URL=http://192.168.4.1 npm --prefix webapp run dev
 `webpack.config.cjs` follows EFIGenieEditor's `ReleaseAssetPlugin.cjs`,
 MiniCssExtractPlugin, Terser, and Zopfli compression setup. `webapp/dist` holds
 plain build artifacts for development; `webapp/distGZ` contains a `.gz`
-counterpart for **every** artifact, including both kernels and manifests.
+counterpart for **every** artifact, including all kernels and manifests.
 Production MMROFS contains only the gzip files. Browsers decompress them
 through HTTP `Content-Encoding`; command-line clients should use:
 

@@ -30,9 +30,15 @@ export async function loadKernel(api, profile, kernel, report, wait = sleep) {
     report('Entering programming mode', 0.03)
     try { await api.ecu.EnableProgrammingMode() }
     catch (error) {
-        if (!isTimeout(error)) throw error
-        report('Waiting for bootloader after ECU reset', 0.03)
-        await wait(1000)
+        if (error instanceof APIError && error.requestService === 0x10 && error.negativeResponseCode === 0x22) {
+            // Continue for every ECU profile; subsequent RAM writes and the
+            // kernel's 0x99 response still have to succeed.
+            report('Continuing kernel load after programming-session NRC 0x22', 0.03)
+        } else {
+            if (!isTimeout(error)) throw error
+            report('Waiting for bootloader after ECU reset', 0.03)
+            await wait(1000)
+        }
     }
     const chunks = kernelWriteChunks(kernel, profile.kernelAddress)
     for (let i = 0; i < chunks.length; ++i) {
@@ -104,7 +110,7 @@ export function planFlash(image, blocks, profile) {
 /** Full image flash. No UDS operations occur before ECU ExecuteMemory succeeds. */
 export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = globalThis.fetch,
     apiFactory = options => new WiCANAPI(options), baseURL = '', storage = globalThis.localStorage,
-    onProgress = () => {}, onBackup = () => {}, wait = sleep }) {
+    onProgress = () => {}, onBackup = () => {}, wait = sleep, forceWriteEntire = false }) {
     const profile = validateImage(type, image)
     onProgress({ message: 'Checking bundled kernel', progress: 0 })
     const kernel = await fetchKernel(profile, kernelMetadata, fetchImpl, baseURL)
@@ -114,14 +120,17 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
     try {
         await api.ready
         await loadKernel(api, profile, kernel, report, wait)
-        report('Reading and saving shadow block', 0.14)
-        const backup = await backupShadow(api, profile, { storage, onBackup })
+        let backup
+        if (profile.shadow) {
+            report('Reading and saving shadow block', 0.14)
+            backup = await backupShadow(api, profile, { storage, onBackup })
+        }
         report('Reading flash block hashes', 0.17)
         const { blocks } = await api.uds.GetFlashBlockMap()
         const plan = planFlash(image, blocks, profile)
-        const changed = plan.filter(b => b.changed)
         // Keep the bootloader/entry blocks until last for full-image programming.
-        const writes = [...changed].sort((a, b) => b.block.address - a.block.address)
+        const writes = plan.filter(b => forceWriteEntire === true || b.changed)
+            .sort((a, b) => b.block.address - a.block.address)
         for (let i = 0; i < writes.length; ++i) {
             const { block, data } = writes[i]
             report(`Streaming block ${block.id} at ${hex(block.address)} · ${data.length.toLocaleString()} bytes`,
@@ -141,8 +150,8 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
             if (!actual || actual.address !== expected.block.address || actual.length !== expected.block.length || actual.sha256.toLowerCase() !== expected.sha256)
                 throw new Error(`Verification failed for block ${expected.block.id}`)
         }
-        report(changed.length ? 'Flash verified. Power-cycle the ECU to start the firmware.' : 'Firmware already matches. Power-cycle the ECU to start it.', 1)
-        return { writtenBlocks: changed.length, skippedBlocks: plan.length - changed.length, backup }
+        report(writes.length ? 'Flash verified. Power-cycle the ECU to start the firmware.' : 'Firmware already matches. Power-cycle the ECU to start it.', 1)
+        return { writtenBlocks: writes.length, skippedBlocks: plan.length - writes.length, backup }
     } catch (error) { failure = error; throw error }
     finally {
         try { await api.Close() }
@@ -153,6 +162,9 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
 }
 
 async function fetchKernel(profile, kernelMetadata, fetchImpl, baseURL) {
+    if (profile.kernelRamSize && (kernelMetadata.loadAddress !== profile.kernelAddress ||
+        kernelMetadata.entryAddress !== profile.kernelAddress || kernelMetadata.ramSize !== profile.kernelRamSize))
+        throw new Error('Bundled kernel memory layout does not match the selected ECU')
     const response = await fetchImpl(`${baseURL}/${kernelMetadata.path}`, { cache: 'no-store' })
     if (!response.ok) throw new Error(`Unable to load bundled kernel: HTTP ${response.status}`)
     const kernel = new Uint8Array(await response.arrayBuffer())
@@ -185,14 +197,15 @@ export async function uploadMemory(api, address, length, { label = 'firmware', o
     return image
 }
 
-/** Full firmware read using the same stock ECU loader as flashing. No flash
+/** Read the profile firmware range after loading the RAM kernel. No flash
  * erase or download/programming requests are issued. */
 export async function readFirmware({ type, kernelMetadata, fetchImpl = globalThis.fetch,
     apiFactory = options => new WiCANAPI(options), baseURL = '',
     onProgress = () => {}, wait = sleep }) {
     const profile = PROFILES[type]
-    if (!profile) throw new Error('Select E78 or E92')
+    if (!profile) throw new Error('Select E38, E78, or E92')
     const report = (message, progress) => onProgress({ message, progress })
+    const memory = 'firmware'
     report('Checking bundled kernel', 0)
     const kernel = await fetchKernel(profile, kernelMetadata, fetchImpl, baseURL)
     const api = apiFactory({ baseURL, type, baudRate: 500000, txId: 0x7E0, rxId: 0x7E8, fetchImpl })
@@ -200,20 +213,21 @@ export async function readFirmware({ type, kernelMetadata, fetchImpl = globalThi
     try {
         await api.ready
         await loadKernel(api, profile, kernel, report, wait)
-        report(`Reading ${type} firmware`, 0.14)
-        const image = await uploadMemory(api, 0, profile.imageSize, {
+        report(`Reading ${type} ${memory}`, 0.14)
+        const image = await uploadMemory(api, profile.readAddress ?? 0, profile.imageSize, {
+            label: memory,
             onChunk(bytes, total) {
-                report(`Reading ${type} firmware · ${bytes.toLocaleString()} / ${total.toLocaleString()} bytes`,
+                report(`Reading ${type} ${memory} · ${bytes.toLocaleString()} / ${total.toLocaleString()} bytes`,
                     0.14 + 0.8 * bytes / total)
             }
         })
-        report('Firmware read complete. Downloading binary. Power-cycle the ECU to start the firmware.', 1)
-        return { type, image, savedAt: new Date().toISOString() }
+        report(`${memory} read complete. Downloading binary. Power-cycle the ECU to start the firmware.`, 1)
+        return { type, image, memory: memory.toLowerCase(), savedAt: new Date().toISOString() }
     } catch (error) { failure = error; throw error }
     finally {
         try { await api.Close() }
         catch (error) {
-            if (!failure) report(`Firmware read complete, but session cleanup failed: ${error.message}`, 1)
+            if (!failure) report(`${memory} read complete, but session cleanup failed: ${error.message}`, 1)
         }
     }
 }
