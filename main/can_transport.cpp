@@ -7,6 +7,7 @@
 #include "freertos/task.h"
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
 #include <stdexcept>
 
 namespace {
@@ -15,6 +16,8 @@ void check(esp_err_t err) {
 }
 twai_timing_config_t timing(uint32_t baud) {
     switch (baud) {
+    case 10000: return TWAI_TIMING_CONFIG_10KBITS();
+    case 20000: return TWAI_TIMING_CONFIG_20KBITS();
     case 25000: return TWAI_TIMING_CONFIG_25KBITS();
     case 50000: return TWAI_TIMING_CONFIG_50KBITS();
     case 100000: return TWAI_TIMING_CONFIG_100KBITS();
@@ -27,10 +30,15 @@ twai_timing_config_t timing(uint32_t baud) {
     }
 }
 }
+CANBus &can_bus() { static CANBus bus; return bus; }
 bool CANBus::supported(uint32_t baud) {
     try { (void)timing(baud); return true; } catch (...) { return false; }
 }
 void CANBus::stop() {
+    std::lock_guard<std::mutex> lock(access_);
+    stopImpl();
+}
+void CANBus::stopImpl() {
     if (!baud_) return;
     // twai_stop also permits BUS_OFF. Uninstall cancels all queued frames.
     (void)twai_stop();
@@ -39,13 +47,15 @@ void CANBus::stop() {
     if (CONFIG_FLASHER_CAN_STANDBY >= 0)
         check(gpio_set_level(gpio_num_t(CONFIG_FLASHER_CAN_STANDBY), 1));
 }
-void CANBus::select(uint32_t baud) {
+void CANBus::select(uint32_t baud, bool listenOnly) {
     auto t = timing(baud); // validate before touching the current controller
+    std::lock_guard<std::mutex> lock(access_);
     twai_status_info_t state{};
-    if (baud == baud_ && twai_get_status_info(&state) == ESP_OK && state.state == TWAI_STATE_RUNNING) return;
-    stop();
+    if (baud == baud_ && listenOnly == listenOnly_ && twai_get_status_info(&state) == ESP_OK && state.state == TWAI_STATE_RUNNING) return;
+    stopImpl();
     twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(gpio_num_t(CONFIG_FLASHER_CAN_TX),
                                         gpio_num_t(CONFIG_FLASHER_CAN_RX), TWAI_MODE_NORMAL);
+    g.mode = listenOnly ? TWAI_MODE_LISTEN_ONLY : TWAI_MODE_NORMAL;
     g.rx_queue_len = 128;
     g.tx_queue_len = 32;
     g.alerts_enabled = TWAI_ALERT_TX_IDLE | TWAI_ALERT_BUS_OFF;
@@ -54,6 +64,7 @@ void CANBus::select(uint32_t baud) {
     auto err = twai_start();
     if (err != ESP_OK) { twai_driver_uninstall(); check(err); }
     baud_ = baud;
+    listenOnly_ = listenOnly;
     if (CONFIG_FLASHER_CAN_STANDBY >= 0) {
         auto pin = gpio_num_t(CONFIG_FLASHER_CAN_STANDBY);
         check(gpio_reset_pin(pin));
@@ -61,20 +72,47 @@ void CANBus::select(uint32_t baud) {
         check(gpio_set_level(pin, 0)); // WiCAN transceiver: low = active
     }
 }
-void CANBus::clear() { check(twai_clear_receive_queue()); }
-void CANBus::send(uint32_t id, bool extended, const uint8_t *data, size_t length, bool wait) {
-    twai_message_t message{};
-    message.identifier = id;
-    message.extd = extended;
-    message.data_length_code = length;
-    memcpy(message.data, data, length);
-    check(twai_transmit(&message, pdMS_TO_TICKS(250)));
-    if (wait) flush();
+void CANBus::clear() {
+    twai_message_t frame{};
+    // Deliver queued hardware frames to every client before clearing the
+    // requesting HTTP endpoint. Never discard another client's traffic.
+    for (unsigned i = 0; i < 128 && receive(frame, 0); ++i) {}
+}
+bool CANBus::Ready() {
+    std::lock_guard<std::mutex> lock(access_);
+    return baud_ != 0;
+}
+std::string CANBus::elmStatus() {
+    std::lock_guard<std::mutex> lock(access_);
+    twai_status_info_t status{};
+    if (!baud_) return "T:00 R:00 F:0";
+    check(twai_get_status_info(&status));
+    char text[48];
+    if (status.state == TWAI_STATE_BUS_OFF)
+        snprintf(text, sizeof(text), "T:OFF R:%02lX F:%lu", (unsigned long)status.rx_error_counter, (unsigned long)(baud_ / 1000));
+    else snprintf(text, sizeof(text), "T:%02lX R:%02lX F:%lu", (unsigned long)status.tx_error_counter,
+        (unsigned long)status.rx_error_counter, (unsigned long)(baud_ / 1000));
+    return text;
+}
+void CANBus::Send(EmbeddedIOServices::CANIdentifier_t id, EmbeddedIOServices::CANData_t data,
+                  uint8_t length, EmbeddedIOServices::can_send_completion_callback_t completion) {
+    CANServiceManager::Frame frame{id, data, length};
+    if (length > 8) throw std::invalid_argument("CAN payload exceeds 8 bytes");
+    sendFrame(canFrame(frame));
+    if (completion) { flush(); completion(); }
+}
+void CANBus::sendFrame(const twai_message_t &frame) {
+    std::lock_guard<std::mutex> lock(access_);
+    if (!baud_ || listenOnly_) throw std::runtime_error("CAN channel is closed or listen-only");
+    if (frame.data_length_code > 8 || frame.identifier > (frame.extd ? 0x1fffffffU : 0x7ffU))
+        throw std::invalid_argument("invalid CAN frame");
+    check(twai_transmit(&frame, pdMS_TO_TICKS(250)));
 }
 void CANBus::flush() {
     // Wait once per ISO-TP message/block, using the TX-idle interrupt.
     const int64_t deadline = esp_timer_get_time() + 250000;
     for (;;) {
+        std::lock_guard<std::mutex> lock(access_);
         twai_status_info_t status{};
         check(twai_get_status_info(&status));
         if (status.state != TWAI_STATE_RUNNING) throw std::runtime_error("CAN bus off");
@@ -86,10 +124,41 @@ void CANBus::flush() {
     }
 }
 bool CANBus::receive(twai_message_t &message, uint32_t waitMs) {
-    auto err = twai_receive(&message, pdMS_TO_TICKS(waitMs));
-    if (err == ESP_ERR_TIMEOUT) return false;
-    check(err);
-    return true;
+    const auto deadline = esp_timer_get_time() + int64_t(waitMs) * 1000;
+    do {
+        {
+            // Preserve hardware FIFO order when HTTP and the socket task both pump.
+            std::lock_guard<std::recursive_mutex> receiveLock(receiveAccess_);
+            bool received = false;
+            {
+                std::lock_guard<std::mutex> lock(access_);
+                if (!baud_) return false;
+                auto err = twai_receive(&message, 0);
+                if (err == ESP_OK) received = message.data_length_code <= 8;
+                else if (err != ESP_ERR_TIMEOUT) check(err);
+            }
+            // Callbacks may transmit a reply; never invoke them under driver locks.
+            if (received) {
+                EmbeddedIOServices::CANData_t data{};
+                memcpy(data.Data, message.data, message.data_length_code);
+                Receive(canIdentifier(message), data, message.data_length_code);
+                return true;
+            }
+        }
+        if (!waitMs) return false;
+        vTaskDelay(1);
+    } while (esp_timer_get_time() < deadline);
+    return false;
+}
+bool CANTransport::receive(twai_message_t &message, uint32_t waitMs) {
+    if (client_->overflowed()) throw std::runtime_error("CAN client receive queue overflow");
+    CANServiceManager::Frame queued{};
+    if (client_->receive(queued)) { message = canFrame(queued); return true; }
+    twai_message_t physical{};
+    // Also pump here for low latency during HTTP transactions and host tests.
+    bus_.receive(physical, waitMs);
+    if (!client_->receive(queued)) return false;
+    message = canFrame(queued); return true;
 }
 void CANTransport::clearDiagnostics() {
     lastRequestService = lastRequestSubfunction = lastResponseService = negativeResponseCode = 0;
@@ -106,7 +175,12 @@ void CANTransport::deliver(const uint8_t *data, size_t length) {
 void CANTransport::reset() {
     incoming_.clear(); expected_ = 0; next_ = 1; receiveDeadline_ = 0;
 }
-void CANTransport::send(const uint8_t *data, size_t length, bool wait) { bus_.send(tx_, extended_, data, length, wait); }
+void CANTransport::send(const uint8_t *data, size_t length, bool wait) {
+    EmbeddedIOServices::CANData_t payload{};
+    std::copy(data, data + length, payload.Data);
+    client_->Send({tx_, uint8_t(extended_ ? 1 : 0)}, payload, length);
+    if (wait) bus_.flush();
+}
 void CANTransport::frame(const twai_message_t &m) {
     if (m.rtr || m.extd != extended_ || m.identifier != rx_ || !m.data_length_code) return;
     const auto *d = m.data;
@@ -119,6 +193,7 @@ void CANTransport::frame(const twai_message_t &m) {
         reset();
         expected_ = ((d[0] & 15) << 8) | d[1];
         if (expected_ <= 7) { reset(); return; }
+        incoming_.reserve(expected_); // Allocate once at the announced ISO-TP length.
         incoming_.assign(d + 2, d + 8);
         receiveDeadline_ = esp_timer_get_time() + 1000000;
         const uint8_t fc[] = {0x30, 0, 0};
@@ -140,7 +215,7 @@ void CANTransport::delayImpl(uint32_t ms) {
     const auto deadline = esp_timer_get_time() + int64_t(ms) * 1000;
     do {
         twai_message_t message{};
-        if (bus_.receive(message, 1)) frame(message);
+        if (receive(message, 1)) frame(message);
     } while (esp_timer_get_time() < deadline);
 }
 void CANTransport::sendImpl(const void *data, size_t length) {
@@ -170,7 +245,7 @@ void CANTransport::sendImpl(const void *data, size_t length) {
             for (;;) {
                 if (esp_timer_get_time() >= deadline) throw std::runtime_error("ISO-TP flow control timeout");
                 twai_message_t m{};
-                if (!bus_.receive(m, 1)) continue;
+                if (!receive(m, 1)) continue;
                 if (!m.rtr && m.extd == extended_ && m.identifier == rx_ &&
                     m.data_length_code >= 3 && (m.data[0] >> 4) == 3) {
                     auto status = m.data[0] & 15;

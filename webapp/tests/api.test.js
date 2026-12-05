@@ -108,3 +108,47 @@ test('ECU errors retain the exact function, service and rejection code', async (
     })
     mock.setFail(null); await api.Close()
 })
+
+test('UDS and ECU reads consume raw byte responses, including empty and NUL payloads', async () => {
+    const calls = []
+    const bytes = new Uint8Array([0, 0x80, 0xff, 0])
+    const api = new WiCANAPI({ fetchImpl: async (path, options) => {
+        calls.push({ path, ...options })
+        if (path.endsWith('/api/open')) return response({ instanceId: 'raw-session' }, 201)
+        if (path.includes('GetFlashBlockMap')) return response({ ok: true, blocks: [{ id: 1 }], payload: '' })
+        if (path.includes('TransferExit')) return new Response(null, { headers: { 'Content-Type': 'application/octet-stream' } })
+        if (path.includes('/uds/') || path.includes('/ecu/ReadMemory')) return new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } })
+        return response({ ok: true })
+    } })
+    await api.ready
+    const result = await api.uds.TransferData({ blockSequenceCounter: 1 })
+    assert.deepEqual(result.payload, bytes)
+    assert.equal(result.instanceId, 'raw-session')
+    assert.equal(result.status, 'Ok')
+    assert.equal(calls.at(-1).headers.Accept, 'application/octet-stream')
+    const read = await api.ecu.ReadMemory({ address: 0, length: 4 })
+    assert.deepEqual(read.data, bytes)
+    assert.equal(read.errorCode, 0)
+    await api.uds.TransferData({ blockSequenceCounter: 2, data: bytes })
+    assert.equal(calls.at(-1).headers['Content-Type'], 'application/octet-stream')
+    assert.equal(calls.at(-1).headers.Accept, 'application/octet-stream')
+    assert.deepEqual((await api.uds.RequestTransferExit()).payload, new Uint8Array())
+    assert.deepEqual((await api.uds.GetFlashBlockMap()).blocks, [{ id: 1 }])
+    assert.equal(calls.at(-1).headers.Accept, undefined)
+    await api.Close()
+})
+
+test('binary requests retain JSON NRC errors and detect incomplete byte responses', async () => {
+    let fail = false
+    const api = new WiCANAPI({ fetchImpl: async path => {
+        if (path.endsWith('/api/open')) return response({ instanceId: 'raw-errors' }, 201)
+        if (path.endsWith('/api/close')) return response({ ok: true })
+        if (!fail) return response({ ok: false, status: 'NegativeResponse', negativeResponseCode: 0x21 }, 422)
+        return { ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/octet-stream' }), arrayBuffer: async () => { throw Error('truncated') } }
+    } })
+    await api.ready
+    await assert.rejects(api.uds.TransferData({ blockSequenceCounter: 1 }), error => error.negativeResponseCode === 0x21 && /NRC 0x21/.test(error.message))
+    fail = true
+    await assert.rejects(api.uds.TransferData({ blockSequenceCounter: 1 }), /incomplete binary response/)
+    await api.Close()
+})

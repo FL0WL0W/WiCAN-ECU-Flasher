@@ -10,8 +10,9 @@
   (https://github.com/FL0WL0W/ESP32C6-CAN-Expander), revision
   `d53cba6cee0c55696b4c63b22fba36e797cabde3`. Only explicit ESP-IDF/FreeRTOS
   header includes were added. The upstream format specification is retained.
-- `partitions.csv` copied unchanged from the local ESPRecovery repository
-  (https://github.com/FL0WL0W/ESPRecovery).
+- The factory-only `partitions.csv` is local to this project. The MMROFS file
+  upload route follows the ESP32C6-CAN-Expander `/upload/<path>` convention;
+  this implementation adds staging/rename before replacing a destination.
 - WiCAN OBD/USB GPIO assignments verified against
   https://github.com/meatpiHQ/wican-fw/blob/main/main/hw_config.h .
 - JavascriptUI: https://github.com/FL0WL0W/JavascriptUI at

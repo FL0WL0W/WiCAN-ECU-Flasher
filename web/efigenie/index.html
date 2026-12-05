@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EFIGenie</title>
+<style>body{font:16px system-ui;max-width:44rem;margin:3rem auto;padding:0 1rem;background:#111827;color:#e5e7eb}input,button{font:inherit;padding:.6rem;margin:.3rem 0}a{color:#93c5fd}li{margin:.5rem 0}#status{white-space:pre-wrap}</style>
+<h1>EFIGenie</h1><p>Upload your EFIGenie website files here. Paths are relative to this site, for example <code>index.html</code> or <code>assets/app.js</code>.</p>
+<form id="upload"><label>File <input id="file" type="file" required></label><br><label>Destination path <input id="path" required placeholder="index.html"></label><br><button>Upload</button></form><p id="status" role="status"></p><h2>Files</h2><ul id="files"></ul>
+<script>
+const status=document.getElementById('status'),file=document.getElementById('file'),path=document.getElementById('path');
+file.onchange=()=>{if(file.files[0])path.value=file.files[0].name};
+async function list(){const response=await fetch('/api/files');if(!response.ok)throw Error('Cannot list files');const data=await response.json();const ul=document.getElementById('files');ul.replaceChildren();for(const item of data.files){const li=document.createElement('li'),a=document.createElement('a');a.href='/'+item.path.split('/').map(encodeURIComponent).join('/');a.textContent=item.path;li.append(a,` (${item.size} bytes)`);ul.append(li)}}
+document.getElementById('upload').onsubmit=async event=>{event.preventDefault();try{const selected=file.files[0];if(!selected)return;status.textContent='Uploading…';const response=await fetch('/upload/'+path.value.replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/'),{method:'POST',body:selected});const data=await response.json();if(!response.ok)throw Error(data.error||'Upload failed');status.textContent='Uploaded '+data.bytes+' bytes';await list()}catch(error){status.textContent=error.message}};
+list().catch(error=>status.textContent=error.message);
+</script></html>

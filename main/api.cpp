@@ -1,4 +1,7 @@
 #include "api.h"
+#include "bound_http_server.h"
+#include "http_dispatch.h"
+#include "storage_path.h"
 #include "can_transport.h"
 #include "flash_stream.h"
 #include "esp_timer.h"
@@ -8,7 +11,6 @@
 #include "UDS.h"
 #include "cJSON.h"
 #include "esp_http_server.h"
-#include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -173,7 +175,7 @@ struct Args {
         return out;
     }
 };
-CANBus bus;
+CANBus &bus = can_bus();
 struct Instance {
     std::string id, type;
     uint32_t baud, rx, tx;
@@ -195,7 +197,7 @@ struct Instance {
         else bad("type must be E38, E78, E92, or GMCAN");
     }
 };
-// HTTPD invokes every handler on one task, so this FIFO and CANBus have one owner.
+// HTTPD owns the FIFO; CAN access is serialized with the socket task.
 std::deque<std::unique_ptr<Instance>> instances;
 JSON describe(const Instance &s) {
     auto result = object();
@@ -214,6 +216,40 @@ esp_err_t reply(httpd_req_t *req, cJSON *json, const char *status = "200 OK") {
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_sendstr(req, text.get());
+}
+bool binaryResponseRequested(httpd_req_t *req) {
+    char accept[96]{};
+    return httpd_req_get_hdr_value_str(req,"Accept",accept,sizeof(accept))==ESP_OK &&
+        strcasecmp(accept,"application/octet-stream")==0;
+}
+esp_err_t replyBinary(httpd_req_t *req,const std::vector<uint8_t> &payload) {
+    httpd_resp_set_status(req,"200 OK");httpd_resp_set_type(req,"application/octet-stream");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    return httpd_resp_send(req,payload.empty()?"":reinterpret_cast<const char *>(payload.data()),payload.size());
+}
+// Keep the binary response alive once and hex-encode directly to the socket.
+// A 4 KiB upload block otherwise needs an 8 KiB std::string, another 8 KiB
+// cJSON string, and multiple growing JSON print buffers at the same time.
+esp_err_t replyPayload(httpd_req_t *req,cJSON *metadata,const char *status,const std::vector<uint8_t> &payload) {
+    std::unique_ptr<char,decltype(&cJSON_free)> text(cJSON_PrintUnformatted(metadata),cJSON_free);
+    if(!text)throw std::bad_alloc();
+    const size_t length=strlen(text.get());
+    if(!length || text.get()[length-1]!='}')throw std::runtime_error("invalid response metadata");
+    httpd_resp_set_status(req,status);httpd_resp_set_type(req,"application/json");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    if(httpd_resp_send_chunk(req,text.get(),length-1)!=ESP_OK)return ESP_FAIL;
+    const char *field=length>2?",\"payload\":\"":"\"payload\":\"";
+    if(httpd_resp_send_chunk(req,field,strlen(field))!=ESP_OK)return ESP_FAIL;
+    static const char digits[]="0123456789abcdef";
+    char buffer[512];
+    for(size_t offset=0;offset<payload.size();) {
+        size_t count=std::min(sizeof(buffer)/2,payload.size()-offset);
+        for(size_t i=0;i<count;++i) {auto byte=payload[offset+i];buffer[i*2]=digits[byte>>4];buffer[i*2+1]=digits[byte&15];}
+        if(httpd_resp_send_chunk(req,buffer,count*2)!=ESP_OK)return ESP_FAIL;
+        offset+=count;
+    }
+    if(httpd_resp_send_chunk(req,"\"}",2)!=ESP_OK)return ESP_FAIL;
+    return httpd_resp_send_chunk(req,nullptr,0);
 }
 const char *ecuStatus(ECUServiceErrorCode code) {
     switch (code) {
@@ -242,7 +278,7 @@ const char *udsName(UDSStatus code) {
     }
     return "Unknown";
 }
-ECUServiceErrorCode callECU(Instance &s, const std::string &method, const Args &a, cJSON *out) {
+ECUServiceErrorCode callECU(Instance &s, const std::string &method, const Args &a, cJSON *out, std::vector<uint8_t> *rawMemory = nullptr) {
     auto &ecu = *s.ecu;
     if (method == "Connect") return ecu.Connect();
     if (method == "Disconnect") return ecu.Disconnect();
@@ -278,8 +314,10 @@ ECUServiceErrorCode callECU(Instance &s, const std::string &method, const Args &
         if (uint64_t(address) + data.size() > (uint64_t(1) << 32)) bad("memory range overflows uint32 address space");
         auto code = method == "ReadMemory" ? ecu.ReadMemory(address, data.data(), data.size())
                                            : ecu.WriteMemory(address, data.data(), data.size());
-        if (method == "ReadMemory" && code == ECU_SERVICE_ERROR_NONE)
-            cJSON_AddStringToObject(out, "data", hex(data.data(), data.size()).c_str());
+        if (method == "ReadMemory" && code == ECU_SERVICE_ERROR_NONE) {
+            if(rawMemory)*rawMemory=std::move(data);
+            else cJSON_AddStringToObject(out, "data", hex(data.data(), data.size()).c_str());
+        }
         return code;
     }
     throw APIError("404 Not Found", "unknown IECUService function");
@@ -344,36 +382,9 @@ std::string path(httpd_req_t *req) {
     std::string uri(req->uri);
     return uri.substr(0, uri.find('?'));
 }
-std::string filePath(const std::string &uri) {
-    // Decode once and reject traversal/separators concealed in percent escapes.
-    std::string decoded;
-    for (size_t i = 0; i < uri.size(); ++i) {
-        unsigned char c = uri[i];
-        if (c == '%') {
-            if (i + 2 >= uri.size()) bad("invalid URL encoding");
-            auto digit = [](char d) -> int {
-                if (d >= '0' && d <= '9') return d - '0';
-                if (d >= 'a' && d <= 'f') return d - 'a' + 10;
-                if (d >= 'A' && d <= 'F') return d - 'A' + 10;
-                bad("invalid URL encoding");
-            };
-            c = (digit(uri[i+1]) << 4) | digit(uri[i+2]); i += 2;
-            if (c == '/' || c == '\\') bad("encoded separator");
-        }
-        if (c < 32 || c == 127 || c == '\\' || c == '%') bad("invalid file path");
-        decoded += char(c);
-    }
-    if (decoded.empty() || decoded[0] != '/' || decoded.size() > 240) bad("invalid file path");
-    size_t start = 1;
-    while (start <= decoded.size()) {
-        auto end = decoded.find('/', start);
-        auto part = decoded.substr(start, end == std::string::npos ? end : end - start);
-        if (part == "." || part == "..") bad("path traversal");
-        if (end == std::string::npos) break;
-        start = end + 1;
-    }
-    if (decoded == "/") decoded = "/index.html";
-    return "/mm" + decoded;
+std::string filePath(const std::string &uri, const WebSite &site = flasherSite) {
+    try { return storage_path(uri, site.folder); }
+    catch (const std::invalid_argument &e) { bad(e.what()); }
 }
 const char *mime(const std::string &p) {
     auto dot = p.rfind('.'); auto ext = dot == std::string::npos ? "" : p.substr(dot);
@@ -389,7 +400,7 @@ const char *mime(const std::string &p) {
     return "application/octet-stream";
 }
 esp_err_t serve(httpd_req_t *req, const std::string &uri) {
-    auto name = filePath(uri);
+    auto name = filePath(uri, request_site(req));
     std::unique_ptr<FILE, decltype(&fclose)> file(fopen(name.c_str(), "rb"), fclose);
     if (!file) {
         char accepted[256]{};
@@ -410,6 +421,11 @@ esp_err_t serve(httpd_req_t *req, const std::string &uri) {
 }
 esp_err_t handle(httpd_req_t *req) {
     auto uri = path(req);
+    if (!request_site(req).flasherApi) {
+        if(req->method != HTTP_GET || uri.rfind("/api/",0)==0)
+            throw APIError("404 Not Found", "unknown endpoint");
+        return serve(req,uri);
+    }
     if (req->method == HTTP_GET) {
         if (uri == "/api/instances") {
             auto out = object(); auto *array = cJSON_AddArrayToObject(out.get(), "instances");
@@ -419,15 +435,6 @@ esp_err_t handle(httpd_req_t *req) {
         }
         if (uri.rfind("/api/", 0) == 0) throw APIError("404 Not Found", "unknown endpoint");
         return serve(req, uri);
-    }
-    if (uri == "/api/recovery" || uri == "/command/resetToOTAUpdater") {
-        auto *factory = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, "factory");
-        if (!factory) throw APIError("404 Not Found", "factory partition not found");
-        auto err = esp_ota_set_boot_partition(factory);
-        if (err != ESP_OK) throw APIError("500 Internal Server Error", esp_err_to_name(err));
-        auto out = object(); cJSON_AddStringToObject(out.get(), "bootPartition", "factory");
-        auto result = reply(req, out.get());
-        vTaskDelay(pdMS_TO_TICKS(200)); esp_restart(); return result;
     }
     const bool binary = binaryRequest(req);
     auto json = binary ? queryParameters(req) : body(req); Args a{json.get()};
@@ -462,7 +469,7 @@ esp_err_t handle(httpd_req_t *req) {
         auto it = std::find_if(instances.begin(), instances.end(), [&](const auto &s) { return s->id == id; });
         if (it == instances.end()) throw APIError("404 Not Found", "unknown or evicted instanceId");
         instances.erase(it);
-        if (instances.empty()) bus.stop();
+        if (!bus.manager.hasClients()) bus.stop();
         auto out = object(); cJSON_AddBoolToObject(out.get(), "closed", true);
         return reply(req, out.get());
     }
@@ -480,12 +487,16 @@ esp_err_t handle(httpd_req_t *req) {
     auto &s = **it;
     bus.select(s.baud);
     bus.clear();
+    s.transport.clearFrames();
     s.transport.reset(); s.transport.failure.clear(); s.transport.clearDiagnostics();
     // Stock RAM loaders can require conservative pacing even when advertising
     // STmin=0. Kernel UDS flash streaming retains the queued, zero-gap path.
     s.transport.minimumSeparationUs = family == "ecu" ? 1000 : 0;
     auto out = object(); cJSON_AddStringToObject(out.get(), "instanceId", s.id.c_str());
     const char *status;
+    std::vector<uint8_t> responsePayload;
+    bool hasPayload=false,hasRawMemory=false;
+    const bool wantBinary=binaryResponseRequested(req);
     try {
         if (family == "flash") {
             if (!binary) throw APIError("415 Unsupported Media Type", "flash block requires application/octet-stream");
@@ -532,7 +543,11 @@ esp_err_t handle(httpd_req_t *req) {
                 if (a.get("length") && a.u32("length") != req->content_len) bad("binary write length mismatch");
                 auto data = binaryChunk(req);
                 code = s.ecu->WriteMemory(address, data.data(), data.size());
-            } else code = callECU(s, method, a, out.get());
+            } else {
+                const bool rawMemory=wantBinary && method=="ReadMemory";
+                code=callECU(s,method,a,out.get(),rawMemory?&responsePayload:nullptr);
+                hasRawMemory=rawMemory && code==ECU_SERVICE_ERROR_NONE;
+            }
             cJSON_AddBoolToObject(out.get(), "ok", code == ECU_SERVICE_ERROR_NONE);
             cJSON_AddNumberToObject(out.get(), "errorCode", code); status = ecuStatus(code);
             cJSON_AddStringToObject(out.get(), "function", method.c_str());
@@ -554,7 +569,7 @@ esp_err_t handle(httpd_req_t *req) {
             cJSON_AddBoolToObject(out.get(), "ok", result.Ok());
             cJSON_AddStringToObject(out.get(), "status", udsName(result.status));
             cJSON_AddNumberToObject(out.get(), "negativeResponseCode", result.negativeResponseCode);
-            cJSON_AddStringToObject(out.get(), "payload", hex(result.payload.data(), result.payload.size()).c_str());
+            responsePayload=std::move(result.payload);hasPayload=true;
             status = udsStatus(result.status);
         }
     } catch (const APIError &) { throw; }
@@ -569,6 +584,10 @@ esp_err_t handle(httpd_req_t *req) {
         cJSON_ReplaceItemInObjectCaseSensitive(out.get(), "ok", cJSON_CreateBool(false));
         status = "502 Bad Gateway";
     }
+    if(wantBinary && !strcmp(status,"200 OK") &&
+       (hasRawMemory || (hasPayload && !cJSON_HasObjectItem(out.get(),"blocks") && !cJSON_HasObjectItem(out.get(),"value"))))
+        return replyBinary(req,responsePayload);
+    if(hasPayload)return replyPayload(req,out.get(),status,responsePayload);
     return reply(req, out.get(), status);
 }
 esp_err_t handler(httpd_req_t *req) {
@@ -585,17 +604,24 @@ esp_err_t handler(httpd_req_t *req) {
     }
 }
 }
-void start_api() {
+httpd_handle_t start_api(void (*registerExtensions)(httpd_handle_t, const WebSite &), const WebSite &site) {
+    start_http_dispatch();
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.uri_match_fn = httpd_uri_match_wildcard;
-    config.stack_size = 12288;
+    config.stack_size = 8192;
+    config.max_uri_handlers = 16;
+    config.max_open_sockets = 5;
+    if(!site.flasherApi)config.ctrl_port += 1;
     config.recv_wait_timeout = 10;
     config.send_wait_timeout = 10;
     config.lru_purge_enable = true;
     httpd_handle_t server = nullptr;
-    ESP_ERROR_CHECK(httpd_start(&server, &config));
-    httpd_uri_t get{}; get.uri = "/*"; get.method = HTTP_GET; get.handler = handler;
-    httpd_uri_t post{}; post.uri = "/*"; post.method = HTTP_POST; post.handler = handler;
+    ESP_ERROR_CHECK(start_bound_http_server(&server, &config, site.address));
+    if (registerExtensions) registerExtensions(server, site);
+    httpd_uri_t get{}; get.uri = "/*"; get.method = HTTP_GET; get.handler = [](httpd_req_t *req) {return dispatch_http(req,handler);};
+    httpd_uri_t post{}; post.uri = "/*"; post.method = HTTP_POST; post.handler = [](httpd_req_t *req) {return dispatch_http(req,handler);};
+    get.user_ctx = post.user_ctx = const_cast<WebSite *>(&site);
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &get));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &post));
+    return server;
 }

@@ -4,6 +4,7 @@ import UISelection from '../vendor/JavascriptUI/UISelection.js'
 import UIButton from '../vendor/JavascriptUI/UIButton.js'
 import '../vendor/JavascriptUI/UI.css'
 import './styles.css'
+import { initDeviceSettings } from './device-settings.js'
 import WiCANAPI from './api.js'
 import { PROFILES, validateImage } from './profiles.js'
 import { flashFirmware, readFirmware } from './flash.js'
@@ -159,3 +160,5 @@ async function run() {
 update()
 // Complete API client available for browser integrations and diagnostics.
 window.WiCANAPI = WiCANAPI
+
+initDeviceSettings(document, () => busy)

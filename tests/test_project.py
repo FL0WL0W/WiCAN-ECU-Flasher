@@ -40,6 +40,23 @@ class ProjectTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mmrofs.pack(directory, 0x190000)
 
+    def test_site_asset_mounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / 'first', Path(tmp) / 'second'
+            first.mkdir(); second.mkdir()
+            (first / 'index.html').write_bytes(b'flasher')
+            (second / 'index.html').write_bytes(b'efigenie')
+            image = mmrofs.pack(first, 0x270000, 'Flasher', [(second, 'EFIGenie')])
+            entries = {}
+            for index in range(2):
+                _, _, length, _, offset, size, *_ = mmrofs.ENTRY.unpack_from(image, index * 32)
+                entries[image[offset:offset+length].decode()] = image[offset+length:offset+size]
+            self.assertEqual(entries, {'Flasher/index.html': b'flasher', 'EFIGenie/index.html': b'efigenie'})
+            with self.assertRaises(ValueError):
+                mmrofs.pack(first, 0x270000, '../Flasher')
+            with self.assertRaises(ValueError):
+                mmrofs.pack(first, 0x270000, 'Flasher', [(second, 'Flasher')])
+
     def test_api_and_curl_cover_pinned_interfaces(self):
         sources = ROOT / 'build/_deps/ecuservice-src'
         self.assertTrue(sources.is_dir(), 'run idf.py build first')
@@ -54,10 +71,9 @@ class ProjectTests(unittest.TestCase):
                 self.assertIn(f'method == "{name}"', api)
                 self.assertRegex(readme, rf'(?m)^{family} {name} ')
 
-    def test_recovery_partition_layout(self):
-        expected = [('nvs', 0x9000, 0x5000), ('otadata', 0xE000, 0x2000),
-                    ('storage', 0x10000, 0x190000), ('factory', 0x1A0000, 0xD0000),
-                    ('ota_0', 0x270000, 0x190000)]
+    def test_factory_partition_layout(self):
+        expected = [('nvs', 0x9000, 0x5000), ('factory', 0x10000, 0x180000),
+                    ('storage', 0x190000, 0x270000)]
         actual = []
         for line in (ROOT / 'partitions.csv').read_text().splitlines():
             if line.startswith('#') or not line.strip():
@@ -67,7 +83,13 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(actual, expected)
         self.assertEqual(actual[-1][1] + actual[-1][2], 4 * 1024 * 1024)
 
-    def test_flash_metadata_preserves_factory(self):
+    def test_ap_does_not_offer_fallback_dns(self):
+        defaults = (ROOT / 'sdkconfig.defaults').read_text()
+        self.assertIn('CONFIG_LWIP_DHCPS_ADD_DNS=n', defaults)
+        built = (ROOT / 'build/config/sdkconfig.h').read_text()
+        self.assertNotIn('#define CONFIG_LWIP_DHCPS_ADD_DNS 1', built)
+
+    def test_flash_metadata_contains_factory_and_storage(self):
         path = ROOT / 'build/flasher_args.json'
         self.assertTrue(path.exists(), 'run idf.py build first')
         # Detect duplicate object keys as well as incorrect offsets.
@@ -78,13 +100,14 @@ class ProjectTests(unittest.TestCase):
                 result[key] = value
             return result
         config = json.loads(path.read_text(), object_pairs_hook=unique)
-        self.assertEqual(int(config['app']['offset'], 0), 0x270000)
-        self.assertNotIn('0x1a0000', config['flash_files'])
+        self.assertEqual(int(config['app']['offset'], 0), 0x10000)
+        self.assertIn('0x190000', config['flash_files'])
+        self.assertNotIn('0x270000', config['flash_files'])
         args = (ROOT / 'build/flash_app_args').read_text()
         self.assertNotIn('0x1a0000', args)
         self.assertEqual(args.count('WiCAN-ECU-Flasher.bin'), 1)
-        self.assertIn('0x270000 WiCAN-ECU-Flasher.bin', args)
-        self.assertLessEqual((ROOT / 'build/WiCAN-ECU-Flasher.bin').stat().st_size, 0x190000)
+        self.assertIn('0x10000 WiCAN-ECU-Flasher.bin', args)
+        self.assertLessEqual((ROOT / 'build/WiCAN-ECU-Flasher.bin').stat().st_size, 0x180000)
 
 
 if __name__ == '__main__':

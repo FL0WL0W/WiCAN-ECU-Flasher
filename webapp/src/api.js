@@ -75,15 +75,25 @@ export default class WiCANAPI {
         }
         this.ready = this.Open()
     }
-    async _request(path, params, method = 'POST', binary = false) {
+    async _request(path, params, method = 'POST', binary = false, responseField = null) {
         let response
         try {
             response = await this.fetch(this.baseURL + path, {
                 method, cache: 'no-store', signal: AbortSignal.timeout(this.requestTimeoutMs),
-                ...(method === 'POST' ? { headers: { 'Content-Type': binary ? 'application/octet-stream' : 'application/json' }, body: binary ? params : JSON.stringify(params) } : {})
+                ...(method === 'POST' ? { headers: { 'Content-Type': binary ? 'application/octet-stream' : 'application/json', ...(responseField ? { Accept: 'application/octet-stream' } : {}) }, body: binary ? params : JSON.stringify(params) } : {})
             })
         } catch (cause) {
             throw new APIError(`WiCAN request failed: ${cause.message}`, { cause })
+        }
+        const contentType = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+        if (response.ok && contentType === 'application/octet-stream') {
+            if (!responseField) throw new APIError('Unexpected binary response', { httpStatus: response.status })
+            let bytes
+            try { bytes = new Uint8Array(await response.arrayBuffer()) }
+            catch { throw new APIError('WiCAN returned an incomplete binary response', { httpStatus: response.status }) }
+            return { instanceId: this.instanceId, ok: true, ...(responseField === 'data'
+                ? { errorCode: 0, function: 'ReadMemory' }
+                : { status: 'Ok', negativeResponseCode: 0 }), [responseField]: bytes }
         }
         let result
         try { result = await response.json() }
@@ -120,14 +130,16 @@ export default class WiCANAPI {
             if (!this.instanceId) throw new Error('Session is unavailable; create a new WiCANAPI instance')
             try {
                 const path = `/api/instances/${encodeURIComponent(this.instanceId)}/${family}/${method}`
+                const responseField = family === 'uds' && !['GetFlashBlockMap', 'UsesLZ4Compression', 'MaximumBlockLength'].includes(method)
+                    ? 'payload' : family === 'ecu' && method === 'ReadMemory' ? 'data' : null
                 if ((family === 'ecu' && method === 'WriteMemory' || family === 'uds' && method === 'TransferData') && params.data != null) {
                     const data = binaryBytes(params.data)
                     const query = new URLSearchParams(family === 'ecu'
                         ? { address: String(params.address), ...(params.length == null ? {} : { length: String(params.length) }) }
                         : { blockSequenceCounter: String(params.blockSequenceCounter) })
-                    return await this._request(`${path}?${query}`, data, 'POST', true)
+                    return await this._request(`${path}?${query}`, data, 'POST', true, responseField)
                 }
-                return await this._request(path, encode(method, params))
+                return await this._request(path, encode(method, params), 'POST', false, responseField)
             } catch (error) {
                 if (error.httpStatus === 404) this.instanceId = null
                 const service = error.requestService ? `, service 0x${error.requestService.toString(16).padStart(2, '0')}` : ''
@@ -170,13 +182,6 @@ export default class WiCANAPI {
             finally { this.instanceId = null; this.closed = true }
         })
         return this._closePromise
-    }
-    Recovery() {
-        return this._enqueue(async () => {
-            const result = await this._request('/api/recovery', {})
-            this.instanceId = null; this.closed = true
-            return result
-        })
     }
     // Positional conveniences for the stock ECU loader. UDS stays under .uds.
     Connect() { return this.ecu.Connect() }

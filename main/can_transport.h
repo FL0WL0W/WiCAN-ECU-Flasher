@@ -1,29 +1,47 @@
 #pragma once
 #include "ICommunicationService.h"
+#include "can_service_manager.h"
 #include "driver/twai.h"
 #include <vector>
 #include <string>
+#include <mutex>
+#include <atomic>
+#include <functional>
+#include <algorithm>
 
-// All methods run on the HTTP server task. No upstream callback map is shared
-// with an ISR or another task; polling in ECUService's delay delivers responses.
-class CANBus {
+// TWAI adapter. Driver access/configuration is serialized per operation.
+// The pinned ICANService has no frame flags: this single-bus adapter uses
+// CANBusNumber bit 0 for extended identifiers and bit 1 for RTR frames.
+class CANBus : public EmbeddedIOServices::ICANService {
 public:
-    void select(uint32_t baud);
+    CANBus() : manager(*this) {}
+    CANServiceManager manager;
+    void Send(EmbeddedIOServices::CANIdentifier_t id, EmbeddedIOServices::CANData_t data,
+              uint8_t length, EmbeddedIOServices::can_send_completion_callback_t completion = nullptr) override;
+    bool Ready() override;
+    std::string elmStatus();
+    void select(uint32_t baud, bool listenOnly = false);
     void stop();
     void clear();
-    void send(uint32_t id, bool extended, const uint8_t *data, size_t length, bool wait = true);
+    void sendFrame(const twai_message_t &frame);
     void flush();
     bool receive(twai_message_t &frame, uint32_t waitMs);
     uint32_t baud() const { return baud_; }
     static bool supported(uint32_t baud);
 private:
-    uint32_t baud_ = 0;
+    void stopImpl();
+    std::mutex access_;
+    std::recursive_mutex receiveAccess_;
+    std::atomic<uint32_t> baud_{0};
+    bool listenOnly_ = false;
 };
+
+CANBus &can_bus();
 
 class CANTransport : public EmbeddedIOServices::ICommunicationService {
 public:
     CANTransport(CANBus &bus, uint32_t rx, uint32_t tx, bool extended)
-        : bus_(bus), rx_(rx), tx_(tx), extended_(extended) {}
+        : bus_(bus), client_(bus.manager.CreateCANService()), rx_(rx), tx_(tx), extended_(extended) {}
     void Send(const void *data, size_t length) override;
     void delay(uint32_t ms);
     void reset();
@@ -35,13 +53,16 @@ public:
     uint8_t negativeResponseCode = 0;
     bool hasNegativeResponse = false;
     void clearDiagnostics();
+    void clearFrames() { client_->clear(); }
 private:
     void sendImpl(const void *data, size_t length);
     void delayImpl(uint32_t ms);
     void frame(const twai_message_t &message);
     void deliver(const uint8_t *data, size_t length);
     void send(const uint8_t *data, size_t length, bool wait = true);
+    bool receive(twai_message_t &message, uint32_t waitMs);
     CANBus &bus_;
+    std::shared_ptr<CANServiceManager::Client> client_;
     uint32_t rx_, tx_;
     bool extended_;
     std::vector<uint8_t> incoming_;
@@ -49,3 +70,16 @@ private:
     uint8_t next_ = 1;
     int64_t receiveDeadline_ = 0;
 };
+
+inline EmbeddedIOServices::CANIdentifier_t canIdentifier(const twai_message_t &frame) {
+    return {frame.identifier, uint8_t((frame.extd ? 1 : 0) | (frame.rtr ? 2 : 0))};
+}
+inline twai_message_t canFrame(const CANServiceManager::Frame &frame) {
+    twai_message_t result{};
+    result.identifier = frame.identifier.CANIdentifier;
+    result.extd = frame.identifier.CANBusNumber & 1;
+    result.rtr = frame.identifier.CANBusNumber & 2;
+    result.data_length_code = frame.length;
+    std::copy(frame.data.Data, frame.data.Data + frame.length, result.data);
+    return result;
+}

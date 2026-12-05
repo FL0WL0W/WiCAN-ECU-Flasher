@@ -4,10 +4,12 @@
 struct twai_message_t { uint32_t identifier=0; bool extd=false, rtr=false; uint8_t data_length_code=0; uint8_t data[8]{}; };
 struct twai_timing_config_t { uint32_t baud; };
 struct twai_filter_config_t {};
-struct twai_general_config_t { unsigned rx_queue_len=0, tx_queue_len=0, alerts_enabled=0; };
-struct twai_status_info_t { int state=0; unsigned msgs_to_tx=0; };
-constexpr int TWAI_STATE_RUNNING=1, TWAI_MODE_NORMAL=0;
+struct twai_general_config_t { int mode=0; unsigned rx_queue_len=0, tx_queue_len=0, alerts_enabled=0; };
+struct twai_status_info_t { int state=0; unsigned msgs_to_tx=0, tx_error_counter=0, rx_error_counter=0; };
+constexpr int TWAI_STATE_BUS_OFF=2, TWAI_STATE_RUNNING=1, TWAI_MODE_NORMAL=0, TWAI_MODE_LISTEN_ONLY=1;
 constexpr unsigned TWAI_ALERT_TX_IDLE=1, TWAI_ALERT_BUS_OFF=2;
+#define TWAI_TIMING_CONFIG_10KBITS() {10000}
+#define TWAI_TIMING_CONFIG_20KBITS() {20000}
 #define TWAI_TIMING_CONFIG_25KBITS() {25000}
 #define TWAI_TIMING_CONFIG_50KBITS() {50000}
 #define TWAI_TIMING_CONFIG_100KBITS() {100000}

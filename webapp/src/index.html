@@ -4,7 +4,7 @@
 <body>
 <main class="workspace">
     <header class="masthead"><a class="brand" href="/" aria-label="WiCAN ECU Flasher home"><span class="brand-mark">W</span>WiCAN<span class="brand-sub">ECU FLASHER</span></a><span class="link-info">CAN · 500 kbit/s</span></header>
-    <section class="intro"><p class="eyebrow">FIRMWARE WORKSPACE</p><h1>A fresh start<br>for your ECU.</h1><p>Load a firmware image. Preserve your recovery data.<br>Flash only what changed, then verify every block.</p></section>
+    <section class="intro"><p class="eyebrow">FIRMWARE WORKSPACE</p><p>Load a firmware image. Preserve your recovery data.<br>Flash only what changed, then verify every block.</p></section>
     <section class="panel" aria-labelledby="flash-title">
         <div class="panel-heading"><h2 id="flash-title">ECU firmware</h2><span id="phase" class="phase">Ready</span></div>
         <div class="field"><label id="ecu-label">ECU type</label><div id="ecu-control"></div><p id="kernel-info" class="hint"></p></div>
@@ -13,6 +13,51 @@
     </section>
     <section id="progress-panel" class="panel progress-panel" hidden aria-labelledby="progress-title"><div class="panel-heading"><h2 id="progress-title">Flash progress</h2><span id="percent">0%</span></div><progress id="progress" max="1" value="0"></progress><p id="status" role="status" aria-live="polite"></p><ol id="steps" class="steps"><li data-step="loader">Load kernel</li><li data-step="backup">Save shadow block</li><li data-step="write">Flash changed blocks</li><li data-step="verify">Verify hashes</li></ol></section>
     <section id="backup-panel" class="panel backup-panel" hidden aria-labelledby="backup-title"><div class="panel-heading"><h2 id="backup-title">Recovery backup</h2><span id="backup-state" class="phase">Captured</span></div><p id="backup-description"></p><div class="password-row"><div><span class="hint">Shadow password</span><code id="shadow-password"></code></div><span id="backup-control"></span></div><p class="hint">Saved in this browser before any flash block is erased. Download a copy to keep with your ECU.</p></section>
+    <details id="device-settings" class="panel device-settings">
+        <summary>Device settings <span class="hint">Wi-Fi and files</span></summary>
+        <form id="wifi-form">
+            <h2>Wi-Fi</h2><p id="wifi-connection" class="hint" role="status"></p>
+            <div class="field"><label for="wifi-mode">Connection mode</label><select id="wifi-mode"><option value="ap">Access point</option><option value="ap_station">Access point + station</option><option value="station">Station only</option></select></div>
+            <div id="wifi-ap-fields" class="settings-grid">
+                <div class="field"><label for="ap-ssid">Access point name</label><input id="ap-ssid" maxlength="32" autocomplete="off" required></div>
+                <div class="field"><label for="ap-password">Access point password</label><input id="ap-password" type="password" minlength="8" maxlength="63" autocomplete="new-password" placeholder="Leave blank to keep current"><label class="checkbox"><input id="ap-open" type="checkbox"> Open access point</label></div>
+            </div>
+            <div id="wifi-station-fields" class="settings-grid" hidden>
+                <div class="field"><label for="station-ssid">Network name</label><input id="station-ssid" maxlength="32" autocomplete="off"></div>
+                <div class="field"><label for="station-password">Network password</label><input id="station-password" type="password" maxlength="64" autocomplete="new-password" placeholder="Leave blank to keep current"><label class="checkbox"><input id="station-open" type="checkbox"> Network has no password</label></div>
+            </div>
+            <fieldset id="wifi-station-interface-fields" hidden><legend>Station IP addresses</legend><p class="hint">Both addresses use the selected Wi-Fi network. Each may use DHCP or a different manually configured subnet.</p><div class="field"><label for="station-gateway-owner">Default gateway interface</label><select id="station-gateway-owner"><option value="flasher">Flasher</option><option value="efigenie">EFIGenie</option><option value="none">Neither (local networks only)</option></select></div>
+                <fieldset><legend>Flasher</legend><p id="flasher-ip-current" class="hint"></p>
+                    <div class="field"><label for="flasher-ip-mode">Flasher address assignment</label><select id="flasher-ip-mode"><option value="dhcp">DHCP</option><option value="manual">Manual</option></select></div>
+                    <fieldset id="flasher-ip-manual" class="settings-grid" hidden disabled><legend>Manual IPv4 settings</legend>
+                        <div class="field"><label for="flasher-ip-address">IP address</label><input id="flasher-ip-address" inputmode="decimal" placeholder="192.168.1.20" required></div>
+                        <div class="field"><label for="flasher-ip-mask">Subnet mask</label><input id="flasher-ip-mask" inputmode="decimal" value="255.255.255.0" required></div>
+                        <div class="field"><label for="flasher-ip-gateway">Default gateway</label><input id="flasher-ip-gateway" inputmode="decimal" placeholder="Optional"></div>
+                        <div class="field"><label for="flasher-ip-dns">DNS server</label><input id="flasher-ip-dns" inputmode="decimal" placeholder="Optional"></div>
+                    </fieldset>
+                </fieldset>
+                <fieldset><legend>EFIGenie</legend><p id="efigenie-ip-current" class="hint"></p>
+                    <div class="field"><label for="efigenie-ip-mode">EFIGenie address assignment</label><select id="efigenie-ip-mode"><option value="dhcp">DHCP</option><option value="manual">Manual</option></select></div>
+                    <fieldset id="efigenie-ip-manual" class="settings-grid" hidden disabled><legend>Manual IPv4 settings</legend>
+                        <div class="field"><label for="efigenie-ip-address">IP address</label><input id="efigenie-ip-address" inputmode="decimal" placeholder="192.168.1.20" required></div>
+                        <div class="field"><label for="efigenie-ip-mask">Subnet mask</label><input id="efigenie-ip-mask" inputmode="decimal" value="255.255.255.0" required></div>
+                        <div class="field"><label for="efigenie-ip-gateway">Default gateway</label><input id="efigenie-ip-gateway" inputmode="decimal" placeholder="Optional"></div>
+                        <div class="field"><label for="efigenie-ip-dns">DNS server</label><input id="efigenie-ip-dns" inputmode="decimal" placeholder="Optional"></div>
+                    </fieldset>
+                </fieldset>
+                <button id="network-status-refresh" type="button" class="settings-button secondary">Refresh network status</button></fieldset>
+            <p class="hint">The access point provides local access at 192.168.80.1 and 192.168.80.2 without advertising a default gateway or DNS server, allowing your phone to keep using cellular data.</p>
+            <p id="station-only-note" class="hint" hidden>After restarting in station-only mode, open each site's assigned address on the selected network.</p>
+            <div class="settings-actions"><button type="submit" class="settings-button">Save Wi-Fi settings</button><button id="device-restart" type="button" class="settings-button secondary">Restart device</button></div>
+            <p id="wifi-status" class="hint" role="status" aria-live="polite"></p>
+        </form>
+        <form id="asset-upload-form">
+            <h2>Device files</h2><p class="hint">Upload browser assets, kernels, or other files. Existing files are replaced after the upload completes. Upload compressed assets with their .gz filename.</p>
+            <div class="settings-grid"><div class="field"><label for="asset-file">File</label><input id="asset-file" type="file" required></div><div class="field"><label for="asset-path">Destination path</label><input id="asset-path" placeholder="kernels/Kernel-E38.bin.gz" required></div></div>
+            <button type="submit" class="settings-button">Upload file</button><p id="asset-status" class="hint" role="status" aria-live="polite"></p>
+            <ul id="device-files" class="device-files"></ul>
+        </form>
+    </details>
     <footer class="page-footer"><span>WiCAN + ECUService</span><span>TX 0x7E0 · RX 0x7E8</span></footer>
 </main>
 </body>

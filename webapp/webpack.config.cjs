@@ -54,7 +54,7 @@ module.exports = async (env, argv) => {
         ],
         devServer: {
             port: 3000, host: '127.0.0.1', hot: true, compress: true,
-            proxy: [{ context: ['/api', '/command'], target: process.env.WICAN_URL || 'http://192.168.4.1' }]
+            proxy: [{ context: ['/api', '/command'], target: process.env.WICAN_URL || 'http://192.168.80.1' }]
         }
     }
 }

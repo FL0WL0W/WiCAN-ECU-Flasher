@@ -1,5 +1,6 @@
 #include "../main/api.cpp"
 #include <iostream>
+#include "slcan_handler.h"
 #include "LZ4.h"
 #include <functional>
 
@@ -63,8 +64,74 @@ std::string opened(uint32_t rate=500000) {
     return cJSON_GetObjectItem(j.get(),"instanceId")->valuestring;
 }
 int main() {
+    // Large UDS responses must remain byte-for-byte compatible without putting
+    // their hex payload into cJSON or allocating a complete printed response.
+    for(size_t size:{size_t(0),size_t(1),size_t(255),size_t(256),size_t(257),size_t(4094)}) {
+        std::vector<uint8_t> bytes(size);for(size_t i=0;i<size;++i)bytes[i]=i;
+        auto metadata=object();cJSON_AddBoolToObject(metadata.get(),"ok",true);
+        httpd_req_t req{"/test",HTTP_GET,0};
+        assert(replyPayload(&req,metadata.get(),"200 OK",bytes)==ESP_OK);
+        auto parsed=response(req);assert(parsed && cJSON_IsTrue(cJSON_GetObjectItem(parsed.get(),"ok")));
+        assert(std::string(cJSON_GetObjectItem(parsed.get(),"payload")->valuestring)==hex(bytes.data(),bytes.size()));
+        assert(!cJSON_HasObjectItem(metadata.get(),"payload"));
+        assert(req.largestChunk<=512);
+    }
+    { auto metadata=object();httpd_req_t req{"/test",HTTP_GET,0};
+      assert(replyPayload(&req,metadata.get(),"200 OK",{})==ESP_OK && req.output=="{\"payload\":\"\"}"); }
+
+    {
+        auto metadata=object();cJSON_AddBoolToObject(metadata.get(),"ok",true);
+        std::vector<uint8_t> payload(4094,0xab);httpd_req_t req{"/test",HTTP_GET,0};
+        cJSON_Hooks hooks{[](size_t size)->void *{return size>1024?nullptr:std::malloc(size);},std::free};
+        cJSON_InitHooks(&hooks);
+        auto result=replyPayload(&req,metadata.get(),"200 OK",payload);
+        cJSON_InitHooks(nullptr);
+        assert(result==ESP_OK && req.output.size()>8190);
+        auto parsed=response(req);assert(parsed && strlen(cJSON_GetObjectItem(parsed.get(),"payload")->valuestring)==8188);
+        httpd_req_t disconnected{"/test",HTTP_GET,0};disconnected.failChunkAt=3;
+        assert(replyPayload(&disconnected,metadata.get(),"200 OK",payload)==ESP_FAIL && disconnected.chunkCalls==4);
+    }
+    for(size_t size:{size_t(0),size_t(1),size_t(256),size_t(4094)}) {
+        std::vector<uint8_t> bytes(size);for(size_t i=0;i<size;++i)bytes[i]=i;
+        httpd_req_t req{"/test",HTTP_GET,0};
+        assert(replyBinary(&req,bytes)==ESP_OK && req.responseType=="application/octet-stream");
+        assert(req.output.size()==size && (size==0 || !memcmp(req.output.data(),bytes.data(),size)));
+    }
+    // Secondary listener cannot enumerate, create or operate ECU instances.
+    for(auto endpoint:{"/api/instances","/api/open","/api/instances/x/ecu/Connect"}) {
+        for(auto method:{HTTP_GET,HTTP_POST}) {
+            httpd_req_t req{endpoint,method,8,"not json"};
+            req.user_ctx=const_cast<WebSite *>(&efigenieSite);
+            handler(&req);
+            assert(req.status=="404 Not Found" && req.offset==0);
+        }
+    }
+    assert(instances.empty());
+    assert(filePath("/index.html",efigenieSite)=="/mm/EFIGenie/index.html");
     auto first=opened(); auto second=opened(250000);
     assert(fake::rate==250000);
+    {
+        std::string uri="/api/instances/"+first+"/uds/TransferData";
+        httpd_req_t req{uri.c_str(),HTTP_POST,26,"{\"blockSequenceCounter\":7}"};req.content_len=req.input.size();req.accept="application/octet-stream";
+        handler(&req);assert(req.status=="200 OK" && req.responseType=="application/octet-stream" && req.output==std::string(1,char(7)));
+        fake::negative=true;
+        httpd_req_t rejected{uri.c_str(),HTTP_POST,req.input.size(),req.input};rejected.accept="application/octet-stream";
+        handler(&rejected);assert(rejected.status=="422 Unprocessable Entity" && rejected.responseType=="application/json");
+        assert(cJSON_GetObjectItem(response(rejected).get(),"negativeResponseCode")->valueint==0x22);
+        fake::negative=false;
+    }
+    {
+        fake::onTransmit=[](const twai_message_t &message) {if(message.data[1]==0x23)fake::enqueue({6,0x63,0,0,0,0,0x80});};
+        std::string uri="/api/instances/"+first+"/ecu/ReadMemory";
+        const std::string data="{\"address\":0,\"length\":1}";
+        httpd_req_t req{uri.c_str(),HTTP_POST,data.size(),data};req.accept="application/octet-stream";
+        handler(&req);assert(req.status=="200 OK" && req.responseType=="application/octet-stream" && req.output==std::string(1,char(0x80)));
+        auto legacy=request(uri,data);assert(std::string(cJSON_GetObjectItem(response(legacy).get(),"data")->valuestring)=="80");
+        fake::onTransmit={};
+        uri="/api/instances/"+first+"/uds/UsesLZ4Compression";
+        httpd_req_t structured{uri.c_str(),HTTP_POST,2,"{}"};structured.accept="application/octet-stream";
+        handler(&structured);assert(structured.status=="200 OK" && structured.responseType=="application/json" && cJSON_HasObjectItem(response(structured).get(),"value"));
+    }
     auto call=[&](const std::string&id,const std::string &method,const std::string &data="{}") {
         return request("/api/instances/"+id+"/"+method,data);
     };
@@ -104,7 +171,7 @@ int main() {
     assert(request("/api/open","{\"type\":\"E78\",\"baudRate\":123}").status=="400 Bad Request");
     assert(request("/api/open","{} garbage").status=="400 Bad Request");
     assert(request("/api/open",std::string(maxBody+1,'x')).status=="413 Payload Too Large");
-    assert(filePath("/assets/app.js")=="/mm/assets/app.js");
+    assert(filePath("/assets/app.js")=="/mm/Flasher/assets/app.js");
     for(auto uri:{"/../a","/%2e%2e/a","/%2fsecret","/%00","/%252e%252e/a","/a\\b"}) {
         bool rejected=false; try{filePath(uri);}catch(const APIError&){rejected=true;} assert(rejected);
     }
@@ -217,6 +284,35 @@ int main() {
     std::vector<uint8_t> received;
     t.RegisterReceiveCallBack([&](auto*,const void*p,size_t n){received.assign((const uint8_t*)p,(const uint8_t*)p+n);return n;});
     fake::respond=false;
+    {
+        // The real ISO-TP transport and SLCAN exchange frames through separate
+        // manager endpoints, in both directions, alongside hardware traffic.
+        class SocketBytes : public EmbeddedIOServices::ICommunicationService {
+        public:
+            std::string output;
+            void Send(const void *p, size_t n) override { output.append(static_cast<const char *>(p), n); }
+        } socket;
+        CommunicationHandler_SLCAN slcan(socket, b.manager.CreateCANService(),
+            [&](uint32_t baud, bool listen) { b.select(baud, listen); });
+        socket.Receive("S6\rO\r", 5); socket.output.clear();
+        const uint8_t request[] = {0x22,0x00};
+        t.Send(request, sizeof(request)); slcan.poll();
+        assert(socket.output == "t7E03022200\r");
+        const std::string response = "t7E83026200\r";
+        socket.Receive(response.data(), response.size());
+        t.delay(1);
+        assert(received == std::vector<uint8_t>({0x62,0x00}));
+        received.clear();
+        fake::enqueue({2,0x62,0x01}); t.delay(1);
+        socket.output.clear(); slcan.poll();
+        assert(socket.output == "t7E83026201\r");
+        assert(received == std::vector<uint8_t>({0x62,0x01}));
+        received.clear();
+        // Later callers may freely overwrite the controller configuration.
+        const std::string reconfigure = "C\rS5\rO\r";
+        socket.Receive(reconfigure.data(), reconfigure.size()); assert(b.baud() == 250000);
+        b.select(500000); assert(b.baud() == 500000);
+    }
     fake::enqueue({0x10,10,1,2,3,4,5,6}); fake::enqueue({0x21,7,8,9,10});
     t.delay(1); assert(received==std::vector<uint8_t>({1,2,3,4,5,6,7,8,9,10}));
     received.clear();
