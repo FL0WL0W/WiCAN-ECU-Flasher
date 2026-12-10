@@ -230,3 +230,60 @@ test('E38 reports sector hash verification failures and closes the session', asy
         fetchImpl: kernelFetch, apiFactory: () => d.api, wait: async () => {} }), /Verification failed/)
     assert.equal(d.events.at(-1), 'close')
 })
+
+for (const type of ['E78', 'E92']) test(`${type}: recovery reuses shadow backup, block programming and verification after BAM`, async () => {
+    const d = device(type, { programmingTimeout: false })
+    const writes = []
+    d.api.ecu.WriteMemory = async ({ address, data }) => { writes.push({ address, length: data.length }); return {} }
+    d.api.LoadBookEKernel = async data => { writes.push({ length: data.length }); d.events.push('execute') }
+    let options
+    const result = await flashFirmware({ type, image: d.image, kernelMetadata: { ...metadata, initializesRamEcc: true },
+        fetchImpl: kernelFetch, storage: storage(), apiFactory: value => { options = value; return d.api },
+        onBackup: d.onBackup, recoveryBackup: { type, password: 'FEEDFACECAFEBEEF' } })
+    assert.equal(options.mode, 'bam')
+    assert.equal(options.baudRate, 200000)
+    assert.equal(Boolean(options.bamBookE), type === 'E92')
+    assert.equal(options.shadowPassword, 'FEEDFACECAFEBEEF')
+    assert.ok(!d.events.includes('unlock') && !d.events.includes('suppress') && !d.events.includes('program'))
+    if (type === 'E92') {
+        assert.deepEqual(writes, [{ length: kernel.length }])
+    } else {
+        assert.equal(options.kernelAddress, PROFILES[type].kernelAddress)
+        assert.equal(options.kernelSize, Math.ceil(kernel.length / 8) * 8)
+        assert.equal(writes[0].address, PROFILES[type].kernelAddress)
+        assert.equal(writes.reduce((sum, w) => sum + w.length, 0), options.kernelSize)
+    }
+    assert.ok(result.backup)
+    assert.ok(result.writtenBlocks > 0)
+    assert.equal(d.events.filter(e => e === 'map').length, 2)
+})
+test('E92 GUI opens a new 100 kbit/s session after a failed 200 kbit/s BAM upload', async () => {
+    const d = device('E92')
+    const rates = []
+    let closedFirst = false
+    d.api.LoadBookEKernel = async () => d.events.push('execute')
+    await flashFirmware({ type: 'E92', image: d.image, kernelMetadata: { ...metadata, initializesRamEcc: true },
+        fetchImpl: kernelFetch, storage: storage(), onBackup: d.onBackup,
+        recoveryBackup: { type: 'E92', password: 'FEEDFACECAFEBEEF' },
+        apiFactory: options => {
+            rates.push(options.baudRate)
+            if (options.baudRate === 100000) {
+                assert.ok(closedFirst)
+                return d.api
+            }
+            return {
+                ready: Promise.resolve(),
+                LoadBookEKernel: async () => { throw Object.assign(new Error('No BAM echo'), { httpStatus: 502, stage: 'BAM SBL upload' }) },
+                Close: async () => { closedFirst = true }
+            }
+        } })
+    assert.deepEqual(rates, [200000, 100000])
+    assert.ok(d.events.includes('map'))
+})
+test('mismatched or invalid recovery password never opens an ECU session', async () => {
+    for (const recoveryBackup of [{ type: 'E92', password: 'FEEDFACECAFEBEEF' }, { type: 'E78', password: '0000FACECAFEBEEF' }]) {
+        await assert.rejects(flashFirmware({ type: 'E78', image: new Uint8Array(PROFILES.E78.imageSize),
+            kernelMetadata: metadata, fetchImpl: kernelFetch, recoveryBackup,
+            apiFactory: () => { assert.fail('must reject before opening') } }))
+    }
+})

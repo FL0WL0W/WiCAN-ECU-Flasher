@@ -1,5 +1,6 @@
 #include "flash_stream.h"
 #include <algorithm>
+#include <exception>
 #include <vector>
 
 namespace {
@@ -39,14 +40,22 @@ FlashStreamResult flashStream(UDS &uds,
         unsigned timeouts = 0;
         for (;;) {
             auto response = send();
-            checkTransport();
+            try { checkTransport(); }
+            catch (const std::exception &error) {
+                result.transportError = error.what();
+                return UDSResponse{UDSStatus::Timeout};
+            }
             if (eraseFailed) return UDSResponse{UDSStatus::NegativeResponse, 0x72};
             const bool retry = (response.status == UDSStatus::NegativeResponse && response.negativeResponseCode == 0x21) ||
                 (retryTimeout && response.status == UDSStatus::Timeout && ++timeouts <= 2);
             if (!retry || now() >= deadline) return response;
             ++result.retries;
             delay(1); // Pump CAN as well as yielding; do not discard erase updates.
-            checkTransport();
+            try { checkTransport(); }
+            catch (const std::exception &error) {
+                result.transportError = error.what();
+                return UDSResponse{UDSStatus::Timeout};
+            }
         }
     };
     result.stage = "queue erase";

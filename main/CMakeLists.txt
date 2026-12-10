@@ -1,4 +1,4 @@
-idf_component_register(SRCS "station_network.cpp" "dhcp_client.cpp" "main.cpp" "api.cpp" "can_transport.cpp" "flash_stream.cpp"
+idf_component_register(SRCS "station_network.cpp" "dhcp_client.cpp" "main.cpp" "api.cpp" "can_transport.cpp" "bam_can_adapter.cpp" "flash_stream.cpp"
     "can_service_manager.cpp" "slcan_handler.cpp" "communication_service_socket.cpp" "slcan_server.cpp"
     "elm327_handler.cpp" "elm327_server.cpp" "network_config.cpp" "network.cpp" "device_api.cpp"
     "websocket_server.cpp" "ble_server.cpp" "http_dispatch.cpp" "bound_http_server.cpp" "ap_alias.cpp" "station_network.cpp" "dhcp_client.cpp" "web_site.cpp"
@@ -16,7 +16,7 @@ FetchContent_Declare(EmbeddedIOServices
 FetchContent_MakeAvailable(EmbeddedIOServices)
 FetchContent_Declare(ECUService
     GIT_REPOSITORY https://github.com/FL0WL0W/ECUService.git
-    GIT_TAG 5e25bdcad46dbc21d9270b985d2b3f52711f9dd0)
+    GIT_TAG 5359270a8446e7f8376d6ddd8f448a6861e64ebb)
 FetchContent_MakeAvailable(ECUService)
 target_link_libraries(${COMPONENT_LIB} PRIVATE ECUService)
 target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)

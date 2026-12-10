@@ -59,9 +59,10 @@ export default class WiCANAPI {
     constructor({ baseURL = '', type = 'E78', baudRate = 500000, txId = 0x7E0,
         rxId = 0x7E8, extended = false, responseTimeoutMs = 1000,
         responsePendingTimeoutMs = 10000, requestTimeoutMs = 120000,
-        fetchImpl = globalThis.fetch } = {}) {
+        fetchImpl = globalThis.fetch, mode = 'stock', shadowPassword, kernelSize, kernelAddress, bamBookE = false } = {}) {
         this.baseURL = baseURL.replace(/\/$/, '')
-        this.options = { type, baudRate, txId, rxId, extended, responseTimeoutMs, responsePendingTimeoutMs }
+        this.options = { type, baudRate, txId, rxId, extended, responseTimeoutMs, responsePendingTimeoutMs,
+            ...(mode === 'stock' ? {} : { mode, shadowPassword, kernelSize, kernelAddress, ...(bamBookE ? { bamBookE } : {}) }) }
         this.requestTimeoutMs = requestTimeoutMs
         // Window.fetch requires its Window receiver when called as a method.
         this.fetch = fetchImpl.bind(globalThis)
@@ -168,6 +169,14 @@ export default class WiCANAPI {
                 if (error.httpStatus === 404) this.instanceId = null
                 throw error
             }
+        })
+    }
+    LoadBookEKernel(kernel) {
+        if (this._closing || this.closed) return Promise.reject(new Error('Session is closed'))
+        const bytes = binaryBytes(kernel)
+        return this._enqueue(async () => {
+            await this.ready
+            return this._request(`/api/instances/${encodeURIComponent(this.instanceId)}/sbl/LoadKernel`, bytes, 'POST', true)
         })
     }
     ListInstances() { return this._enqueue(() => this._request('/api/instances', undefined, 'GET')) }

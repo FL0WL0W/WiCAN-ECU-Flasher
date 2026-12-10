@@ -6,6 +6,59 @@ HTTP, provides SLCAN on TCP **3333** and ELM327 on TCP **35000**, and serves
 a webpack flashing application from MMROFS. The browser UI
 uses FL0WL0W/JavascriptUI and bundles the latest released E38, E78, and E92 kernels.
 
+
+## E78 / E92 bootpin recovery over BAM CAN
+
+Select the ECU type and a full firmware image, then select a matching recovery
+backup and use **Flash firmware** in **Recovery backups**. **Add recovery backup**
+accepts the ECU's 16 hexadecimal digit shadow password (an optional `0x` prefix
+is accepted). Password-only entries are identified separately from complete
+shadow backups. The list shows entries for the selected ECU type only; download
+backups to preserve them outside this browser.
+
+Power-cycle the ECU with its board-specific boot straps set for BAM serial boot
+before starting recovery. Use fixed-rate BAM. On MPC5674F, EVTO high during reset selects that mode.
+WiCAN does not drive boot pins. Restore the normal boot
+straps and power-cycle again after verification. After an echo failure the
+ROM protocol position is uncertain; another upload may work without cycling if
+the ECU has returned to BAM.
+
+BAM uses standard CAN frames. The ROM receives the shadow password on
+`0x11`, the big-endian RAM address and size on `0x12`, and payload bytes on
+`0x13`. Each matching echo on `0x01`, `0x02`, or `0x03` releases the
+next frame. The ROM starts execution after the last frame. WiCAN waits for
+ISO-TP `0x99` at 500 kbit/s before reading the shadow backup or programming
+firmware.
+
+### E78 recovery
+
+The GUI uploads the released kernel directly at `0x40014000` using 200 kbit/s.
+The released kernel initializes its own RAM ECC, so the image needs only
+8-byte alignment.
+
+API clients open an E78 session with `mode: "bam"`, `baudRate: 200000`, the
+shadow password, `kernelAddress: 0x40014000`, and the aligned `kernelSize`.
+Send consecutive `ecu/WriteMemory` calls beginning at that address. Call
+`ecu/ExecuteMemory` at the entry address after the final write confirms ready.
+
+### E92 recovery
+
+The GUI opens a fixed 200 kbit/s recovery session and retries at 100 kbit/s
+in a new session if the BAM upload fails. WiCAN downloads the embedded VLE
+SBL and streams the Book E bridge and kernel at the successful BAM rate
+through a 4 KiB HTTP buffer, advancing after each matching SBL echo. The
+bridge switches the SRAM mapping to Book E and starts the kernel at
+`0x40010000`.
+
+API clients open an E92 BAM session with `bamBookE: true`, `baudRate: 200000`,
+and the shadow password, then POST the raw released Kernel-E92 binary to
+`/api/instances/<id>/sbl/LoadKernel`. For fallback, open a new session with
+`baudRate: 100000`. Reuse the successful session for UDS after ready.
+
+ECUService provides the E92 assembly sources and generated payloads. To rebuild
+them, run `python3 scripts/build_e92_tiny_sbl.py` from the ECUService checkout,
+then update WiCAN's ECUService pin to the resulting commit.
+
 ## Read firmware
 
 Select **E78** or **E92**, then click **Read firmware**; no input file is needed.
@@ -142,6 +195,9 @@ The listener accepts one ELM connection independently of the SLCAN connection.
 Bitrate/mode changes use the same last-setting-wins behavior as the other clients.
 
 ## Build
+
+CMake FetchContent pins ECUService and downloads it into
+`build/_deps/ecuservice-src` with the default build directory.
 
 Requires ESP-IDF **5.5.x** (validated with 5.5.2), CMake **3.30+**, Python 3,
 Ninja, Git, and **Node.js 22+ / npm**. Builds need internet access to resolve

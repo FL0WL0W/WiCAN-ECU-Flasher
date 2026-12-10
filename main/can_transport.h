@@ -11,7 +11,8 @@
 
 // TWAI adapter. Driver access/configuration is serialized per operation.
 // The pinned ICANService has no frame flags: this single-bus adapter uses
-// CANBusNumber bit 0 for extended identifiers and bit 1 for RTR frames.
+// CANBusNumber bit 0 for extended identifiers, bit 1 for RTR frames,
+// and bit 2 for single-shot transmission (no hardware retransmission).
 class CANBus : public EmbeddedIOServices::ICANService {
 public:
     CANBus() : manager(*this) {}
@@ -25,6 +26,13 @@ public:
     void clear();
     void sendFrame(const twai_message_t &frame);
     void flush();
+    enum class TxStatus { NotSent, Acked, Failed, Timeout, BusOff };
+    struct TxResult {
+        TxStatus status = TxStatus::NotSent;
+        uint32_t txErrors = 0, rxErrors = 0, busErrors = 0;
+    };
+    static const char *txStatusName(TxStatus status);
+    TxResult sendFrameConfirmed(const twai_message_t &frame, uint32_t timeoutUs);
     bool receive(twai_message_t &frame, uint32_t waitMs);
     uint32_t baud() const { return baud_; }
     static bool supported(uint32_t baud);
@@ -54,6 +62,7 @@ public:
     bool hasNegativeResponse = false;
     void clearDiagnostics();
     void clearFrames() { client_->clear(); }
+    CANServiceManager::Client &client() { return *client_; }
 private:
     void sendImpl(const void *data, size_t length);
     void delayImpl(uint32_t ms);
@@ -79,6 +88,7 @@ inline twai_message_t canFrame(const CANServiceManager::Frame &frame) {
     result.identifier = frame.identifier.CANIdentifier;
     result.extd = frame.identifier.CANBusNumber & 1;
     result.rtr = frame.identifier.CANBusNumber & 2;
+    result.ss = (frame.identifier.CANBusNumber & 4) != 0;
     result.data_length_code = frame.length;
     std::copy(frame.data.Data, frame.data.Data + frame.length, result.data);
     return result;

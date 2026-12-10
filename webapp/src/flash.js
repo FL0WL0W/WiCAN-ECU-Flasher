@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import WiCANAPI, { APIError, toHex } from './api.js'
 import { PROFILES, validateImage } from './profiles.js'
+import { normalizePassword } from './recovery.js'
 
 // Pure JavaScript SHA-256 also works on the WiCAN's plain HTTP origin, where
 // browsers do not expose crypto.subtle. Hashes match the kernels' ECC masking.
@@ -16,31 +17,42 @@ export function kernelWriteChunks(image, address) {
     return offsets.map(offset => ({ address: address + offset, data: image.subarray(offset, offset + size) }))
 }
 export async function loadKernel(api, profile, kernel, report, wait = sleep) {
-    report('Unlocking ECU', 0.02)
-    await api.ecu.UnlockECU()
-    report('Suppressing broadcast messages', 0.025)
-    try { await api.ecu.SuppressBroadcastMessages({ suppress: true }) }
-    catch (error) {
-        // The custom application may omit the acknowledgment; stock ECUs need
-        // the command before A5 01 or reject it with conditions-not-correct.
-        if (!isTimeout(error)) throw error
+    if (profile.bamBookE) {
+        report(`Loading E92 recovery kernel at ${profile.bamBaudRate / 1000} kbit/s`, 0.04)
+        await api.LoadBookEKernel(kernel)
+        return
     }
-    // Some firmware resets into its bootloader without transmitting the 0x50
-    // response. This bench-tested timeout is provisional until a RAM write ACKs.
-    report('Entering programming mode', 0.03)
-    try { await api.ecu.EnableProgrammingMode() }
-    catch (error) {
-        if (error instanceof APIError && error.requestService === 0x10 && error.negativeResponseCode === 0x22) {
-            // Continue for every ECU profile; subsequent RAM writes and the
-            // kernel's 0x99 response still have to succeed.
-            report('Continuing kernel load after programming-session NRC 0x22', 0.03)
-        } else {
+    if (!profile.bam) {
+        report('Unlocking ECU', 0.02)
+        await api.ecu.UnlockECU()
+        report('Suppressing broadcast messages', 0.025)
+        try { await api.ecu.SuppressBroadcastMessages({ suppress: true }) }
+        catch (error) {
+            // The custom application may omit the acknowledgment; stock ECUs need
+            // the command before A5 01 or reject it with conditions-not-correct.
             if (!isTimeout(error)) throw error
-            report('Waiting for bootloader after ECU reset', 0.03)
-            await wait(1000)
+        }
+        // Some firmware resets into its bootloader without transmitting the 0x50
+        // response. This bench-tested timeout is provisional until a RAM write ACKs.
+        report('Entering programming mode', 0.03)
+        try { await api.ecu.EnableProgrammingMode() }
+        catch (error) {
+            if (error instanceof APIError && error.requestService === 0x10 && error.negativeResponseCode === 0x22) {
+                // Continue for every ECU profile; subsequent RAM writes and the
+                // kernel's 0x99 response still have to succeed.
+                report('Continuing kernel load after programming-session NRC 0x22', 0.03)
+            } else {
+                if (!isTimeout(error)) throw error
+                report('Waiting for bootloader after ECU reset', 0.03)
+                await wait(1000)
+            }
         }
     }
-    const chunks = kernelWriteChunks(kernel, profile.kernelAddress)
+    // BAM starts its handshake inside the first WriteMemory call, after the
+    // complete first chunk has reached WiCAN. Avoid HTTP gaps before data.
+    const chunks = profile.bam ? Array.from({ length: Math.ceil(kernel.length / 4000) }, (_, i) => ({
+        address: profile.kernelAddress + i * 4000, data: kernel.subarray(i * 4000, (i + 1) * 4000)
+    })) : kernelWriteChunks(kernel, profile.kernelAddress)
     for (let i = 0; i < chunks.length; ++i) {
         const { address, data } = chunks[i]
         report(`Loading kernel ${i + 1}/${chunks.length}`, 0.04 + 0.07 * i / chunks.length)
@@ -48,7 +60,8 @@ export async function loadKernel(api, profile, kernel, report, wait = sleep) {
         catch (error) { error.message = `Kernel load at ${hex(address)} (${data.length} bytes): ${error.message}`; throw error }
     }
     report('Starting kernel', 0.12)
-    // ExecuteMemory returns success only after receiving the kernel's 0x99 ready.
+    // Success requires the kernel's 0x99 ready. BAM waits during the final
+    // write because its ROM starts execution automatically.
     await api.ecu.ExecuteMemory({ address: profile.kernelAddress })
 }
 
@@ -110,16 +123,46 @@ export function planFlash(image, blocks, profile) {
 /** Full image flash. No UDS operations occur before ECU ExecuteMemory succeeds. */
 export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = globalThis.fetch,
     apiFactory = options => new WiCANAPI(options), baseURL = '', storage = globalThis.localStorage,
-    onProgress = () => {}, onBackup = () => {}, wait = sleep, forceWriteEntire = false }) {
+    onProgress = () => {}, onBackup = () => {}, wait = sleep, forceWriteEntire = false, recoveryBackup }) {
     const profile = validateImage(type, image)
     onProgress({ message: 'Checking bundled kernel', progress: 0 })
-    const kernel = await fetchKernel(profile, kernelMetadata, fetchImpl, baseURL)
-    const api = apiFactory({ baseURL, type, baudRate: 500000, txId: 0x7E0, rxId: 0x7E8, fetchImpl })
+    let kernel = await fetchKernel(profile, kernelMetadata, fetchImpl, baseURL)
+    let recoveryOptions = {}, loadProfile = profile
+    if (recoveryBackup) {
+        if (!profile.bamRamSize || recoveryBackup.type !== type) throw new Error('Recovery backup must match the selected E78 or E92 ECU')
+        const shadowPassword = normalizePassword(recoveryBackup.password)
+        const direct = kernelMetadata.initializesRamEcc === true
+        if (type === 'E92') {
+            if (!direct) throw new Error('E92 recovery requires a RAM ECC-initializing kernel')
+            loadProfile = { ...profile, bam: true, bamBookE: true }
+            recoveryOptions = { mode: 'bam', shadowPassword, bamBookE: true }
+        } else {
+            kernel = bamPayload(profile, kernel, { initializesRamEcc: direct })
+            const kernelAddress = direct ? profile.kernelAddress : 0x40000000
+            loadProfile = { ...profile, bam: true, kernelAddress }
+            recoveryOptions = { mode: 'bam', shadowPassword, kernelAddress, kernelSize: kernel.length }
+        }
+    }
+    const open = baudRate => apiFactory({ ...recoveryOptions, baseURL, type, baudRate, txId: 0x7E0, rxId: 0x7E8, fetchImpl })
     const report = (message, progress) => onProgress({ message, progress })
+    let baudRate = recoveryBackup ? profile.bamBaudRate : 500000
+    let api = open(baudRate)
     let failure
     try {
-        await api.ready
-        await loadKernel(api, profile, kernel, report, wait)
+        for (let attempt = 0; ; ++attempt) {
+            await api.ready
+            try {
+                await loadKernel(api, loadProfile.bamBookE ? { ...loadProfile, bamBaudRate: baudRate } : loadProfile, kernel, report, wait)
+                break
+            } catch (error) {
+                const reset = error.restartUpload === true
+                const bamFailed = error.httpStatus === 502 && error.stage === 'BAM SBL upload'
+                if (!loadProfile.bamBookE || attempt >= 4 || (!reset && !bamFailed)) throw error
+                await api.Close()
+                if (bamFailed) baudRate = 100000
+                api = open(baudRate)
+            }
+        }
         let backup
         if (profile.shadow) {
             report('Reading and saving shadow block', 0.14)
@@ -159,6 +202,23 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
             if (!failure) report(`Firmware verified, but session cleanup failed: ${error.message}`, 1)
         }
     }
+}
+
+// Updated kernels initialize BSS/heap/stack ECC themselves. Legacy releases
+// retain the padded-RAM path until their manifest advertises that capability.
+export function bamPayload(profile, kernel, { initializesRamEcc = false } = {}) {
+    if (!profile.bamRamSize || !kernel.length || kernel.length > profile.kernelMaxSize) throw new Error('Invalid BAM kernel')
+    if (initializesRamEcc) {
+        const payload = new Uint8Array(Math.ceil(kernel.length / 8) * 8)
+        payload.set(kernel)
+        return payload
+    }
+    const payload = new Uint8Array(profile.bamRamSize - (profile.bamTailSize ?? 0))
+    const words = new DataView(payload.buffer)
+    for (const [i, word] of [0x3D800000 | (profile.kernelAddress >>> 16),
+        0x618C0000 | (profile.kernelAddress & 0xFFFF), 0x7D8903A6, 0x4E800420].entries()) words.setUint32(i * 4, word, false)
+    payload.set(kernel, profile.kernelAddress - 0x40000000)
+    return payload
 }
 
 async function fetchKernel(profile, kernelMetadata, fetchImpl, baseURL) {

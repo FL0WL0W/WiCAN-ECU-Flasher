@@ -21,6 +21,8 @@ public:
         bool receive(Frame &frame);
         void poll();
         void clear();
+        // Alternate driver transaction while preserving routing to other clients.
+        void sendUsing(const Frame &frame, const std::function<void()> &transmit);
         void enable(bool enabled);
         bool overflowed();
     private:

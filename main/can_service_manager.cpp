@@ -49,6 +49,13 @@ CANServiceManager::Client::Client(CANServiceManager &hub)
           if (!enabled_) throw std::runtime_error("CAN client is closed"); }
         hub_.send(this, {id, data, length}, std::move(completion));
       }), hub_(hub) {}
+void CANServiceManager::Client::sendUsing(const Frame &frame, const std::function<void()> &transmit) {
+    if (frame.length > 8) throw std::invalid_argument("CAN payload exceeds 8 bytes");
+    { std::lock_guard<std::mutex> lock(hub_.mutex_);
+      if (!enabled_) throw std::runtime_error("CAN client is closed"); }
+    transmit();
+    hub_.distribute(this, frame);
+}
 bool CANServiceManager::Client::Ready() {
     { std::lock_guard<std::mutex> lock(hub_.mutex_); if (!enabled_) return false; }
     return hub_.Ready();

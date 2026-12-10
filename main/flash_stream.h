@@ -11,6 +11,7 @@ struct FlashStreamOptions {
 struct FlashStreamResult {
     UDSResponse response;
     std::string stage;
+    std::string transportError;
     uint32_t bytes = 0;
     uint32_t transfers = 0;
     uint32_t retries = 0;

@@ -118,5 +118,18 @@ int main() {
         } catch (const std::runtime_error &) { failed = true; }
         assert(failed && !kernel.accepted && !kernel.exited && kernel.callbacks() == 0);
     }
+    {
+        MockKernel kernel(16000);
+        UDS uds(&kernel,[&](uint32_t ms){kernel.pump(ms);},3,10);
+        unsigned checks=0;
+        const auto result=flashStream(uds,kernel,{7,0x20000,16000},
+            [](uint8_t *p,size_t n){std::fill_n(p,n,0x55);},
+            [&](uint32_t ms){kernel.pump(ms);},[&]{return kernel.time;},[&]{
+                if(++checks==3)throw std::runtime_error("CAN TX queue stalled");
+            });
+        assert(!result.response.Ok() && result.transportError=="CAN TX queue stalled");
+        assert(result.stage=="transfer data" && result.bytes==0 && result.retries==0);
+        assert(kernel.accepted==1 && !kernel.exited && kernel.callbacks()==0);
+    }
     std::cout << "Binary stream: erase/write overlap, bounded reads, LZ4, backpressure, retry, rollover and completion checks passed\n";
 }

@@ -22,6 +22,14 @@ twai_timing_config_t timing(uint32_t baud) {
     case 50000: return TWAI_TIMING_CONFIG_50KBITS();
     case 100000: return TWAI_TIMING_CONFIG_100KBITS();
     case 125000: return TWAI_TIMING_CONFIG_125KBITS();
+    case 200000:
+    case 400000: {
+        twai_timing_config_t config = TWAI_TIMING_CONFIG_500KBITS();
+        config.quanta_resolution_hz = baud * 20;
+        config.tseg_1 = 15;
+        config.tseg_2 = 4;
+        return config;
+    }
     case 250000: return TWAI_TIMING_CONFIG_250KBITS();
     case 500000: return TWAI_TIMING_CONFIG_500KBITS();
     case 800000: return TWAI_TIMING_CONFIG_800KBITS();
@@ -58,7 +66,7 @@ void CANBus::select(uint32_t baud, bool listenOnly) {
     g.mode = listenOnly ? TWAI_MODE_LISTEN_ONLY : TWAI_MODE_NORMAL;
     g.rx_queue_len = 128;
     g.tx_queue_len = 32;
-    g.alerts_enabled = TWAI_ALERT_TX_IDLE | TWAI_ALERT_BUS_OFF;
+    g.alerts_enabled = TWAI_ALERT_TX_IDLE | TWAI_ALERT_BUS_OFF | TWAI_ALERT_TX_SUCCESS | TWAI_ALERT_TX_FAILED;
     twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
     check(twai_driver_install(&g, &t, &f));
     auto err = twai_start();
@@ -106,7 +114,20 @@ void CANBus::sendFrame(const twai_message_t &frame) {
     if (!baud_ || listenOnly_) throw std::runtime_error("CAN channel is closed or listen-only");
     if (frame.data_length_code > 8 || frame.identifier > (frame.extd ? 0x1fffffffU : 0x7ffU))
         throw std::invalid_argument("invalid CAN frame");
-    check(twai_transmit(&frame, pdMS_TO_TICKS(250)));
+    const auto error = twai_transmit(&frame, pdMS_TO_TICKS(250));
+    if (error == ESP_ERR_TIMEOUT) {
+        twai_status_info_t status{};
+        const auto statusError = twai_get_status_info(&status);
+        char detail[240];
+        snprintf(detail, sizeof(detail),
+            "CAN TX queue timed out after 250 ms: baud=%lu ID=0x%lX DLC=%u state=%d queued=%u TEC=%lu REC=%lu status=%s",
+            (unsigned long)baud_.load(), (unsigned long)frame.identifier,
+            frame.data_length_code, int(status.state), unsigned(status.msgs_to_tx),
+            (unsigned long)status.tx_error_counter, (unsigned long)status.rx_error_counter,
+            esp_err_to_name(statusError));
+        throw std::runtime_error(detail);
+    }
+    check(error);
 }
 void CANBus::flush() {
     // Wait once per ISO-TP message/block, using the TX-idle interrupt.
@@ -121,6 +142,50 @@ void CANBus::flush() {
         uint32_t alerts = 0;
         const auto err = twai_read_alerts(&alerts, pdMS_TO_TICKS(250));
         if (err != ESP_OK && err != ESP_ERR_TIMEOUT) check(err);
+    }
+}
+const char *CANBus::txStatusName(TxStatus status) {
+    switch (status) {
+    case TxStatus::Acked: return "acked";
+    case TxStatus::Failed: return "failed";
+    case TxStatus::Timeout: return "timeout";
+    case TxStatus::BusOff: return "bus-off";
+    default: return "not-sent";
+    }
+}
+CANBus::TxResult CANBus::sendFrameConfirmed(const twai_message_t &frame, uint32_t timeoutUs) {
+    // Own the hardware from stale-alert drain through completion, so another
+    // client cannot have its completion attributed to this frame.
+    std::lock_guard<std::mutex> lock(access_);
+    if (!baud_ || listenOnly_) throw std::runtime_error("CAN channel is closed or listen-only");
+    if (!frame.ss || frame.data_length_code > 8 || frame.identifier > (frame.extd ? 0x1fffffffU : 0x7ffU))
+        throw std::invalid_argument("Confirmed CAN send requires a valid single-shot frame");
+    twai_status_info_t before{};
+    check(twai_get_status_info(&before));
+    if (before.state != TWAI_STATE_RUNNING) return {TxStatus::BusOff, before.tx_error_counter, before.rx_error_counter, 0};
+    if (before.msgs_to_tx) throw std::runtime_error("CAN TX queue busy before confirmed send");
+    uint32_t stale = 0;
+    const auto drained = twai_read_alerts(&stale, 0);
+    if (drained != ESP_OK && drained != ESP_ERR_TIMEOUT) check(drained);
+    check(twai_transmit(&frame, 0));
+    const auto deadline = esp_timer_get_time() + timeoutUs;
+    uint32_t observed = 0;
+    for (;;) {
+        uint32_t alerts = 0;
+        const auto err = twai_read_alerts(&alerts, 0);
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) check(err);
+        if (err == ESP_OK) observed |= alerts;
+        twai_status_info_t status{};
+        check(twai_get_status_info(&status));
+        TxResult result{TxStatus::NotSent, status.tx_error_counter, status.rx_error_counter,
+                        status.bus_error_count - before.bus_error_count};
+        if (status.state != TWAI_STATE_RUNNING) result.status = TxStatus::BusOff;
+        else if (status.tx_failed_count != before.tx_failed_count || (observed & TWAI_ALERT_TX_FAILED))
+            result.status = TxStatus::Failed;
+        else if (!status.msgs_to_tx && (observed & TWAI_ALERT_TX_SUCCESS)) result.status = TxStatus::Acked;
+        else if (esp_timer_get_time() >= deadline) result.status = TxStatus::Timeout;
+        if (result.status != TxStatus::NotSent) return result;
+        vTaskDelay(1);
     }
 }
 bool CANBus::receive(twai_message_t &message, uint32_t waitMs) {

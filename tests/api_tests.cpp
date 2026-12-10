@@ -2,18 +2,22 @@
 #include <iostream>
 #include "slcan_handler.h"
 #include "LZ4.h"
+#include "E92BookELoader.h"
 #include <functional>
 
 namespace fake {
 int64_t now=0;
 uint32_t rate=0, counter=0;
 unsigned installs=0, pendingTx=0, idleWaits=0;
-bool queuedTx=false;
+bool queuedTx=false, failTransmit=false, suppressTxCompletion=false;
+uint32_t txAlerts=0, failedTx=0, busErrors=0;
+std::function<bool(const twai_message_t&)> rejectFrame;
 bool running=false, failInstall=false, respond=true, negative=false;
 std::deque<twai_message_t> rx;
 std::vector<twai_message_t> tx;
 std::vector<int64_t> times;
 std::function<void(const twai_message_t&)> onTransmit;
+std::function<void()> onStart;
 void enqueue(std::initializer_list<uint8_t> data) {
     twai_message_t m{}; m.identifier=0x7E8; m.data_length_code=data.size();
     std::copy(data.begin(),data.end(),m.data); rx.push_back(m);
@@ -26,14 +30,21 @@ uint32_t esp_random() { return ++fake::counter; }
 int twai_stop() { fake::running=false; return 0; }
 int twai_driver_uninstall() { fake::rate=0; fake::rx.clear(); return 0; }
 int twai_driver_install(const twai_general_config_t*,const twai_timing_config_t*t,const twai_filter_config_t*) {
-    if(fake::failInstall)return -1; fake::rate=t->baud; ++fake::installs; return 0;
+    if(fake::failInstall)return -1; fake::rate=t->quanta_resolution_hz ? t->quanta_resolution_hz / (1 + t->tseg_1 + t->tseg_2) : t->baud; ++fake::installs; return 0;
 }
-int twai_start() { fake::running=true; return 0; }
-int twai_get_status_info(twai_status_info_t*s) { s->state=fake::running?TWAI_STATE_RUNNING:0; s->msgs_to_tx=fake::pendingTx; return 0; }
+int twai_start() { fake::running=true; if(fake::onStart)fake::onStart(); return 0; }
+int twai_get_status_info(twai_status_info_t*s) { s->state=fake::running?TWAI_STATE_RUNNING:0; s->msgs_to_tx=fake::pendingTx; s->tx_failed_count=fake::failedTx; s->bus_error_count=fake::busErrors; return 0; }
 int twai_clear_receive_queue() { fake::rx.clear(); return 0; }
 int twai_transmit(const twai_message_t*m,unsigned) {
-    if(fake::queuedTx)++fake::pendingTx;
+    if(fake::failTransmit)return ESP_ERR_TIMEOUT;
+    if(fake::queuedTx || fake::suppressTxCompletion)++fake::pendingTx;
     fake::tx.push_back(*m); fake::times.push_back(fake::now);
+    if(fake::rejectFrame && fake::rejectFrame(*m)) {
+        ++fake::failedTx;++fake::busErrors;fake::pendingTx=0;
+        fake::txAlerts|=TWAI_ALERT_TX_FAILED|TWAI_ALERT_TX_IDLE;
+        return 0;
+    }
+    if(!fake::queuedTx && !fake::suppressTxCompletion)fake::txAlerts|=TWAI_ALERT_TX_SUCCESS|TWAI_ALERT_TX_IDLE;
     if(fake::onTransmit)fake::onTransmit(*m);
     else if(fake::respond && (m->data[0]>>4)==0) {
         if(fake::negative)fake::enqueue({3,0x7f,m->data[1],0x22});
@@ -41,9 +52,15 @@ int twai_transmit(const twai_message_t*m,unsigned) {
     }
     return 0;
 }
-int twai_read_alerts(uint32_t *alerts,unsigned) {
-    ++fake::idleWaits; fake::now += fake::pendingTx * 200; fake::pendingTx=0;
-    *alerts=TWAI_ALERT_TX_IDLE; return 0;
+int twai_read_alerts(uint32_t *alerts,unsigned wait) {
+    ++fake::idleWaits;
+    if(!fake::suppressTxCompletion && fake::pendingTx) {
+        fake::now+=fake::pendingTx*200;fake::pendingTx=0;
+        fake::txAlerts|=TWAI_ALERT_TX_SUCCESS|TWAI_ALERT_TX_IDLE;
+    }
+    *alerts=fake::txAlerts;fake::txAlerts=0;
+    if(!*alerts){vTaskDelay(wait);return ESP_ERR_TIMEOUT;}
+    return 0;
 }
 int twai_receive(twai_message_t*m,unsigned wait) {
     if(fake::rx.empty()) { vTaskDelay(wait); return ESP_ERR_TIMEOUT; }
@@ -282,7 +299,7 @@ int main() {
     // flow control, block size, STmin, and 4-bit sequence rollover.
     CANBus b; b.select(500000); CANTransport t(b,0x7e8,0x7e0,false);
     std::vector<uint8_t> received;
-    t.RegisterReceiveCallBack([&](auto*,const void*p,size_t n){received.assign((const uint8_t*)p,(const uint8_t*)p+n);return n;});
+    auto receiveCallback = t.RegisterReceiveCallBack([&](auto*,const void*p,size_t n){received.assign((const uint8_t*)p,(const uint8_t*)p+n);return n;});
     fake::respond=false;
     {
         // The real ISO-TP transport and SLCAN exchange frames through separate
@@ -347,5 +364,265 @@ int main() {
     fake::queuedTx=false;
     fake::onTransmit={}; fake::rx.clear();
     t.Send(data.data(),data.size()); assert(!t.failure.empty());
+    // BAM session options are validated without exposing the password in metadata.
+    assert(request("/api/open", R"({"type":"E38","mode":"bam","baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF","kernelSize":131072})").status == "400 Bad Request");
+    assert(request("/api/open", R"({"type":"E78","mode":"bam","baudRate":200000,"shadowPassword":"0000FACECAFEBEEF","kernelSize":131072})").status == "400 Bad Request");
+    assert(request("/api/open", R"({"type":"E92","mode":"bam","baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF","kernelSize":262144})").status == "400 Bad Request");
+    auto bamOpen = request("/api/open", R"({"type":"E92","mode":"bam","baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF","kernelSize":262128})");
+    assert(bamOpen.status == "201 Created");
+    assert(bamOpen.output.find("FEEDFACECAFEBEEF") == std::string::npos);
+    auto bamJSON = response(bamOpen);
+    const std::string bamID = cJSON_GetObjectItem(bamJSON.get(), "instanceId")->valuestring;
+    std::vector<int64_t> bamTransmitTimes;
+    fake::onTransmit = [&](const twai_message_t &frame) {
+        assert(frame.identifier == 0x11 || frame.identifier == 0x12);
+        bamTransmitTimes.push_back(fake::now);
+        auto echo = frame; echo.identifier -= 0x10; fake::rx.push_back(echo);
+    };
+    auto bamUnlock = request("/api/instances/" + bamID + "/ecu/UnlockECU", "{}");
+    assert(bamUnlock.status == "200 OK");
+    assert(bamTransmitTimes.size() == 2 && bamTransmitTimes[1] - bamTransmitTimes[0] == 0);
+    auto bamEnable = request("/api/instances/" + bamID + "/ecu/EnableProgrammingMode", "{}");
+    assert(bamEnable.status == "200 OK" && bamTransmitTimes.size() == 2);
+    fake::onTransmit = {};
+    request("/api/close", "{\"instanceId\":\"" + bamID + "\"}");
+    // Echo failures stop immediately, including an unanswered initial password.
+    for (const std::string scenario : {"fallback", "silent", "bad password echo", "header timeout", "data timeout", "explicit rate", "transport error"}) {
+        const uint32_t initialRate = scenario == "explicit rate" ? 400000 : 200000;
+        auto openedBam = request("/api/open", "{\"type\":\"E92\",\"mode\":\"bam\",\"baudRate\":" + std::to_string(initialRate) +
+            ",\"shadowPassword\":\"FEEDFACECAFEBEEF\",\"kernelAddress\":1073807360,\"kernelSize\":16}");
+        assert(openedBam.status == "201 Created");
+        auto openedJSON = response(openedBam);
+        const std::string id = cJSON_GetObjectItem(openedJSON.get(), "instanceId")->valuestring;
+        const std::string path = "/api/instances/" + id + "/ecu/";
+        std::vector<std::pair<uint32_t,uint32_t>> attempts;
+        fake::onTransmit = [&](const twai_message_t &frame) {
+            attempts.emplace_back(fake::rate,frame.identifier);
+            if (scenario == "silent" || scenario == "explicit rate" ||
+                (scenario == "fallback" && fake::rate == 200000) ||
+                (scenario == "header timeout" && frame.identifier == 0x12) ||
+                (scenario == "data timeout" && frame.identifier == 0x13)) return;
+            auto echo = frame; echo.identifier -= 0x10;
+            if (scenario == "bad password echo") echo.data[0] ^= 1;
+            fake::rx.push_back(echo);
+        };
+        fake::failTransmit = scenario == "transport error";
+        auto unlock = scenario == "fallback"
+            ? request(path + "WriteMemory", R"({"address":1073807360,"data":"0001020304050607"})")
+            : request(path + "UnlockECU", "{}");
+        fake::failTransmit = false;
+        if (scenario == "data timeout") {
+            assert(unlock.status == "200 OK");
+            assert(request(path + "WriteMemory", R"({"address":1073807360,"data":"0001020304050607"})").status == "502 Bad Gateway");
+            assert(attempts.size() == 3 && fake::rate == 200000);
+        } else {
+            assert(unlock.status == "502 Bad Gateway");
+            assert(fake::rate == initialRate);
+            assert(attempts.size() == (scenario == "header timeout" ? 2U : scenario == "transport error" ? 0U : 1U));
+            const auto count = attempts.size();
+            assert(request(path + "UnlockECU", "{}").status != "200 OK");
+            assert(attempts.size() == count);
+        }
+        fake::onTransmit = {};
+        request("/api/close", "{\"instanceId\":\"" + id + "\"}");
+    }
+    auto directBam = request("/api/open", R"({"type":"E78","mode":"bam","baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF","kernelAddress":"0x40014000","kernelSize":32704})");
+    assert(directBam.status == "201 Created");
+    auto directJSON = response(directBam);
+    const std::string directID = cJSON_GetObjectItem(directJSON.get(), "instanceId")->valuestring;
+    fake::onTransmit = [&](const twai_message_t &frame) {
+        if (frame.identifier == 0x12) {
+            const uint8_t expected[] = {0x40,0x01,0x40,0x00,0x00,0x00,0x7F,0xC0};
+            assert(std::equal(std::begin(expected),std::end(expected),frame.data));
+        }
+        auto echo=frame; echo.identifier-=0x10; fake::rx.push_back(echo);
+    };
+    assert(request("/api/instances/"+directID+"/ecu/UnlockECU","{}").status == "200 OK");
+    fake::onTransmit = {};
+    request("/api/close", "{\"instanceId\":\""+directID+"\"}");
+    assert(request("/api/open", R"({"type":"E78","mode":"bam","baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF","kernelAddress":"0x40013FF8","kernelSize":32704})").status == "400 Bad Request");
+    // The final echo completes the BAM upload, but WiCAN still requires the
+    // direct E78 kernel to announce ready at 500 kbit/s.
+    for (bool sendsReady : {false, true}) {
+        auto opened = request("/api/open", R"({"type":"E78","mode":"bam","baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF","kernelAddress":"0x40014000","kernelSize":16})");
+        assert(opened.status == "201 Created");
+        auto json = response(opened);
+        const std::string id = cJSON_GetObjectItem(json.get(), "instanceId")->valuestring;
+        fake::onStart = [&] { if (sendsReady && fake::rate == 500000) fake::enqueue({1,0x99}); };
+        fake::onTransmit = [](const twai_message_t &frame) {
+            assert(fake::rate == 200000);
+            auto echo = frame; echo.identifier -= 0x10; fake::rx.push_back(echo);
+        };
+        const auto path = "/api/instances/" + id + "/ecu/";
+        auto loaded = binaryRequestTest(path + "WriteMemory?address=0x40014000", std::string(16, 'K'));
+        assert(loaded.status == (sendsReady ? "200 OK" : "502 Bad Gateway"));
+        auto executed = request(path + "ExecuteMemory", R"({"address":"0x40014000"})");
+        assert((executed.status == "200 OK") == sendsReady);
+        assert(fake::rate == 500000);
+        fake::onStart = {}; fake::onTransmit = {};
+        request("/api/close", "{\"instanceId\":\"" + id + "\"}");
+    }
+    constexpr unsigned sblFrames = sizeof(E92TinySbl) / 8;
+    constexpr unsigned bridgeFrames = sizeof(E92BookEBridge) / 8;
+    constexpr unsigned streamFrames = 8192 + bridgeFrames;
+    const std::string bookEOptions = R"({"type":"E92","mode":"bam","bamBookE":true,"baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF"})";
+    // The caller selects the BAM rate. WiCAN streams without added pacing
+    // and switches locally to receive kernel ready at 500k.
+    for (unsigned rate : {200000U, 100000U}) {
+        auto options = bookEOptions;
+        options.replace(options.find("200000"), 6, std::to_string(rate));
+        auto opened = request("/api/open", options);
+        assert(opened.status == "201 Created");
+        auto json = response(opened);
+        const std::string id = cJSON_GetObjectItem(json.get(), "instanceId")->valuestring;
+        const std::string kernel(4099, 'K');
+        unsigned stage1 = 0, raw = 0;
+        int64_t last = 0;
+        fake::onStart = [] { if (fake::rate == 500000) fake::enqueue({1,0x99}); };
+        fake::onTransmit = [&](const twai_message_t &frame) {
+            if (stage1 == sblFrames) {
+                assert(frame.identifier == 0x11 && frame.data_length_code == 8 && frame.ss);
+                if (raw) assert(fake::now == last);
+                last = fake::now;
+                for (unsigned i = 0; i < 8; ++i) {
+                    const size_t offset = raw * 8 + i;
+                    const uint8_t expected = offset < sizeof(E92BookEBridge) ? E92BookEBridge[offset]
+                        : offset < sizeof(E92BookEBridge) + kernel.size() ? 'K' : 0;
+                    assert(frame.data[i] == expected);
+                }
+                ++raw;
+                auto echo = frame; echo.identifier = 0x31; fake::rx.push_back(echo);
+                return;
+            }
+            assert(fake::rate == rate);
+            if (frame.identifier == 0x13) {
+                assert(std::equal(frame.data, frame.data + 8, E92TinySbl + stage1 * 8));
+                ++stage1;
+            }
+            auto echo = frame; echo.identifier -= 0x10; fake::rx.push_back(echo);
+        };
+        auto loaded = binaryRequestTest("/api/instances/" + id + "/sbl/LoadKernel", kernel);
+        assert(loaded.status == "200 OK" && raw == streamFrames && stage1 == sblFrames);
+        auto report = response(loaded);
+        assert(cJSON_GetObjectItem(report.get(), "sblEchoedFrames")->valueint == int(streamFrames));
+        assert(cJSON_GetObjectItem(report.get(), "canAckedFrames")->valueint == int(streamFrames));
+        assert(fake::rate == 500000);
+        fake::onStart = {}; fake::onTransmit = {};
+        request("/api/close", "{\"instanceId\":\"" + id + "\"}");
+    }
+    // A BAM password echo stops the stream and tells the caller to reconnect.
+    for (unsigned echoPosition : {1U,streamFrames}) {
+        auto opened=request("/api/open",bookEOptions);
+        auto json=response(opened);
+        const std::string id=cJSON_GetObjectItem(json.get(),"instanceId")->valuestring;
+        bool streaming=false;
+        fake::onStart = [] { if (fake::rate == 500000) fake::enqueue({1,0x99}); };
+        unsigned passwords=0,headers=0,dataFrames=0,raw=0,total=0;
+        fake::onTransmit=[&](const twai_message_t &out) {
+            if(streaming) {
+                assert(out.identifier==0x11 && out.data_length_code==8 && out.ss);
+                ++raw;++total;
+                if(passwords==1 && raw==echoPosition) {
+                    auto echo=out;echo.identifier=1;fake::rx.push_back(echo);
+                    streaming=false; // ECU returned to password phase.
+                } else {
+                    auto ack=out;ack.identifier=0x31;fake::rx.push_back(ack);
+                }
+                return;
+            }
+            if(out.identifier==0x11) {++passwords;raw=dataFrames=0;}
+            if(out.identifier==0x12)++headers;
+            if(out.identifier==0x13 && ++dataFrames==sblFrames)streaming=true;
+            auto echo=out;echo.identifier-=0x10;fake::rx.push_back(echo);
+        };
+        auto loaded=binaryRequestTest("/api/instances/"+id+"/sbl/LoadKernel","kernel");
+        assert(loaded.status=="502 Bad Gateway" && passwords==1 && headers==1 && total==echoPosition);
+        auto report=response(loaded);
+        assert(cJSON_IsTrue(cJSON_GetObjectItem(report.get(),"restartUpload")));
+        assert(cJSON_GetObjectItem(report.get(),"streamCanId")->valueint==0x11);
+        assert(cJSON_GetObjectItem(report.get(),"frames")->valueint==int(echoPosition));
+        fake::onStart={};fake::onTransmit={};request("/api/close","{\"instanceId\":\""+id+"\"}");
+    }
+    // A missing or corrupt SBL echo stops at the first unverified frame, without replay.
+    for(bool corrupt : {false,true}) {
+        auto opened=request("/api/open",bookEOptions);
+        auto json=response(opened);const std::string id=cJSON_GetObjectItem(json.get(),"instanceId")->valuestring;
+        bool streaming=false;unsigned passwords=0,dataFrames=0,raw=0;
+        fake::onTransmit=[&](const twai_message_t &out) {
+            if(streaming) {
+                assert(out.identifier==0x11);++raw;
+                if(raw==3 && !corrupt)return;
+                auto ack=out;ack.identifier=0x31;if(raw==3)ack.data[0]^=1;
+                fake::rx.push_back(ack);return;
+            }
+            if(out.identifier==0x11)++passwords;
+            if(out.identifier==0x13 && ++dataFrames==sblFrames)streaming=true;
+            auto ack=out;ack.identifier-=0x10;fake::rx.push_back(ack);
+        };
+        auto loaded=binaryRequestTest("/api/instances/"+id+"/sbl/LoadKernel","kernel");
+        assert(loaded.status=="502 Bad Gateway" && raw==3 && passwords==1);
+        assert(loaded.output.find(corrupt?"SBL echo mismatch at frame 3":"SBL echo timeout at frame 3")!=std::string::npos);
+        auto report=response(loaded);
+        assert(cJSON_GetObjectItem(report.get(),"sblEchoedFrames")->valueint==2);
+        assert(cJSON_GetObjectItem(report.get(),"canAckedFrames")->valueint==3);
+        assert(cJSON_GetObjectItem(report.get(),"sblEchoedBytes")->valueint==16);
+        fake::onTransmit={};request("/api/close","{\"instanceId\":\""+id+"\"}");
+    }
+    // A failed hardware TX is distinct from an acknowledged frame lacking an SBL echo.
+    {
+        auto opened=request("/api/open",bookEOptions);
+        auto json=response(opened);const std::string id=cJSON_GetObjectItem(json.get(),"instanceId")->valuestring;
+        bool streaming=false;unsigned dataFrames=0,raw=0;
+        fake::rejectFrame=[&](const twai_message_t &out){return streaming && out.identifier==0x11 && ++raw==2;};
+        fake::onTransmit=[&](const twai_message_t &out){
+            auto ack=out;
+            if(streaming)ack.identifier=0x31;
+            else {ack.identifier-=0x10;if(out.identifier==0x13 && ++dataFrames==sblFrames)streaming=true;}
+            fake::rx.push_back(ack);
+        };
+        auto loaded=binaryRequestTest("/api/instances/"+id+"/sbl/LoadKernel","kernel");
+        assert(loaded.status=="502 Bad Gateway" && raw==2);
+        auto report=response(loaded);
+        assert(cJSON_GetObjectItem(report.get(),"canAckedFrames")->valueint==1);
+        assert(cJSON_GetObjectItem(report.get(),"canTxFailedFrames")->valueint==1);
+        assert(cJSON_GetObjectItem(report.get(),"sblEchoedFrames")->valueint==1);
+        assert(std::string(cJSON_GetObjectItem(report.get(),"lastCanTxStatus")->valuestring)=="failed");
+        fake::onTransmit={};fake::rejectFrame={};request("/api/close","{\"instanceId\":\""+id+"\"}");
+    }
+    // A silent BAM stops after one password exchange at the selected rate.
+    {
+        auto opened=request("/api/open",bookEOptions);
+        auto json=response(opened);
+        const std::string id=cJSON_GetObjectItem(json.get(),"instanceId")->valuestring;
+        unsigned passwords=0;
+        fake::onTransmit=[&](const twai_message_t &frame) {assert(frame.identifier==0x11);++passwords;};
+        auto loaded=binaryRequestTest("/api/instances/"+id+"/sbl/LoadKernel","kernel");
+        assert(loaded.status=="502 Bad Gateway" && passwords==1 && fake::rate==200000);
+        auto report=response(loaded);
+        assert(cJSON_GetObjectItem(report.get(),"frames")->valueint==0);
+        fake::onTransmit={};request("/api/close","{\"instanceId\":\""+id+"\"}");
+    }
+    // Stale success must not turn a missing completion into ACK success.
+    {
+        b.select(100000);
+        fake::onTransmit=[](const twai_message_t &){};
+        fake::txAlerts=TWAI_ALERT_TX_SUCCESS;
+        fake::suppressTxCompletion=true;
+        twai_message_t out{};out.identifier=0x11;out.data_length_code=8;out.ss=true;
+        auto result=b.sendFrameConfirmed(out,2000);
+        assert(result.status==CANBus::TxStatus::Timeout);
+        fake::suppressTxCompletion=false;fake::pendingTx=0;fake::txAlerts=0;fake::onTransmit={};
+    }
+    t.UnRegisterReceiveCallBack(receiveCallback);
+    fake::onTransmit = {};
+    fake::failTransmit = true;
+    bool queueFailure = false;
+    try { twai_message_t m{}; m.identifier=0x7E0; m.data_length_code=8; b.sendFrame(m); }
+    catch(const std::runtime_error &error) {
+        const std::string message=error.what();
+        queueFailure = message.find("CAN TX queue timed out after 250 ms") != std::string::npos &&
+            message.find("ID=0x7E0") != std::string::npos && message.find("TEC=") != std::string::npos;
+    }
+    assert(queueFailure); fake::failTransmit = false;
     b.stop(); std::cout<<"API lifecycle, baud switching, validation, and ISO-TP checks passed\n";
 }

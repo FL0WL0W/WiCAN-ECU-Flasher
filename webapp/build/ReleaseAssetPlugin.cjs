@@ -29,7 +29,7 @@ module.exports = class ReleaseAssetPlugin {
         if(asset.digest && asset.digest !== `sha256:${sha256}`)
             throw new Error(`Release checksum does not match ${assetName}`)
         return new ReleaseAssetPlugin(bytes, {
-            ...metadata, path: outputPath, version: release.tag_name,
+            ...metadata, ...metadata, path: outputPath, version: release.tag_name,
             releaseURL: release.html_url, sha256, size: bytes.length
         }, { define, manifestPath })
     }

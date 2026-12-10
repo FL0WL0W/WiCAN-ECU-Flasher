@@ -16,13 +16,12 @@ void worker(void *) {
         auto fd=httpd_req_to_sockfd(work.request);
         esp_err_t result=ESP_FAIL;
         try {result=work.handler(work.request);} catch(...) {}
-        // Async completion does not drain unread bodies like the synchronous
-        // HTTP path does. Preserve keep-alive framing for handlers that ignore it.
-        if(result==ESP_OK && !work.closeAfter) {
-            char discard[256];int count;
-            while((count=httpd_req_recv(work.request,discard,sizeof(discard)))>0) {}
-            if(count<0)result=ESP_FAIL;
-        }
+        // Async completion does not drain request bodies. Drain on errors and
+        // Connection: close too: shutting down with unread TCP data can reset
+        // the connection and truncate the JSON error response already sent.
+        char discard[512];int count;
+        while((count=httpd_req_recv(work.request,discard,sizeof(discard)))>0) {}
+        if(count<0)result=ESP_FAIL;
         // Shutdown while the HTTP server still reserves this descriptor for
         // the async request. A queued close after completion can race FD reuse.
         if(result!=ESP_OK || work.closeAfter)shutdown(fd,SHUT_RDWR);
