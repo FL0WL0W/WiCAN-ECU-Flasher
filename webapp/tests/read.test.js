@@ -49,9 +49,9 @@ function device(type, failure) {
     }
     return { api, events, image, sequences, writes, get exitCount() { return exitCount } }
 }
-for (const type of ['E38', 'E78', 'E92']) test(`${type}: reads exact full image with rollover and closes before returning`, async () => {
+for (const type of ['E38', 'E67', 'E78', 'E92']) test(`${type}: reads exact full image with rollover and closes before returning`, async () => {
     const d = device(type), progress = []
-    const result = await readFirmware({ type, kernelMetadata: type === 'E38' ? { ...kernelMetadata, loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000 } : kernelMetadata, fetchImpl, apiFactory: options => {
+    const result = await readFirmware({ type, kernelMetadata: PROFILES[type].kernelRamSize ? { ...kernelMetadata, loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000 } : kernelMetadata, fetchImpl, apiFactory: options => {
         assert.equal(options.type, type)
         assert.equal(options.baudRate, 500000)
         return d.api

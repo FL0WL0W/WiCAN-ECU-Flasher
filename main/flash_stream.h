@@ -27,4 +27,5 @@ FlashStreamResult flashStream(UDS &uds,
     const std::function<void(uint8_t *, size_t)> &read,
     const std::function<void(uint32_t)> &delay,
     const std::function<int64_t()> &now,
-    const std::function<void()> &checkTransport);
+    const std::function<void()> &checkTransport,
+    const std::function<bool()> &recoverInitialFlowControlTimeout = {});

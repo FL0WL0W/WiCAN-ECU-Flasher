@@ -17,7 +17,7 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
     if (profile.shadow) shadow.set([1, 2, 3, 4, 5, 6, 7, 8], profile.shadow.passwordOffset)
     let mode, readOffset = 0, maps = 0, hasBackup = false, transferCount = 0
     let address = 0
-    const regions = type === 'E38' ? Array.from({ length: 46 }, (_, id) => {
+    const regions = profile.kernelRamSize ? Array.from({ length: 46 }, (_, id) => {
         const block = { id, address, length: id < 8 || id >= 38 ? 0x2000 : 0x10000 }
         address += block.length
         return block
@@ -186,10 +186,10 @@ test('RAM failure after ignored programming-session NRC 0x22 still stops executi
 const e38Metadata = { ...metadata, loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000 }
 for (const type of Object.keys(PROFILES).filter(type => !PROFILES[type].recoveryOnly)) test(`${type}: forceWriteEntire rewrites every matching sector in descending order and verifies`, async () => {
     const d = device(type, { matches: true })
-    const result = await flashFirmware({ type, image: d.image, kernelMetadata: type === 'E38' ? e38Metadata : metadata,
+    const result = await flashFirmware({ type, image: d.image, kernelMetadata: d.profile.kernelRamSize ? e38Metadata : metadata,
         fetchImpl: kernelFetch, apiFactory: () => d.api, storage: storage(), onBackup: d.onBackup,
         wait: async () => {}, forceWriteEntire: true })
-    const blocks = type === 'E38' ? 46 : d.image.length / 0x20000
+    const blocks = d.profile.kernelRamSize ? 46 : d.image.length / 0x20000
     assert.equal(result.writtenBlocks, blocks)
     assert.equal(result.skippedBlocks, 0)
     assert.deepEqual(d.events.filter(e => Array.isArray(e) && e[0] === 'erase'),

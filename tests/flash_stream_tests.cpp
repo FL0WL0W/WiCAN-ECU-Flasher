@@ -131,5 +131,20 @@ int main() {
         assert(result.stage=="transfer data" && result.bytes==0 && result.retries==0);
         assert(kernel.accepted==1 && !kernel.exited && kernel.callbacks()==0);
     }
+    {
+        MockKernel kernel(16000);
+        UDS uds(&kernel, [&](uint32_t ms) { kernel.pump(ms); }, 3, 10);
+        unsigned checks = 0, recovered = 0;
+        auto result = flashStream(uds, kernel, {7, 0x20000, 16000},
+            [](uint8_t *p, size_t n) { std::fill_n(p, n, 0x55); },
+            [&](uint32_t ms) { kernel.pump(ms); }, [&] { return kernel.time; },
+            [&] {
+                if (++checks == 2) throw std::runtime_error("ISO-TP flow control timeout");
+            },
+            [&] { ++recovered; return true; });
+        assert(result.response.Ok() && result.bytes == 16000 && recovered == 1);
+        assert(result.retries >= 1 && result.eraseCompleted);
+        assert(kernel.exited && kernel.callbacks() == 0);
+    }
     std::cout << "Binary stream: erase/write overlap, bounded reads, LZ4, backpressure, retry, rollover and completion checks passed\n";
 }

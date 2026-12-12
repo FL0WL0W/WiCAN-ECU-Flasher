@@ -364,6 +364,15 @@ int main() {
     fake::queuedTx=false;
     fake::onTransmit={}; fake::rx.clear();
     t.Send(data.data(),data.size()); assert(!t.failure.empty());
+    assert(t.recoverInitialFlowControlTimeout() && t.failure.empty());
+    assert(!t.recoverInitialFlowControlTimeout());
+    fake::onTransmit=[](const twai_message_t &m) {
+        if ((m.data[0] >> 4) == 1) fake::enqueue({0x30, 1, 0});
+    };
+    t.Send(data.data(),data.size());
+    assert(t.failure == "ISO-TP flow control timeout");
+    assert(!t.recoverInitialFlowControlTimeout()); // One consecutive frame was sent.
+    fake::onTransmit={};
     // BAM session options are validated without exposing the password in metadata.
     assert(request("/api/open", R"({"type":"E38","mode":"bam","baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF","kernelSize":131072})").status == "400 Bad Request");
     assert(request("/api/open", R"({"type":"E78","mode":"bam","baudRate":200000,"shadowPassword":"0000FACECAFEBEEF","kernelSize":131072})").status == "400 Bad Request");

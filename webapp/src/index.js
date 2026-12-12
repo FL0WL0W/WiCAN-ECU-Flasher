@@ -10,7 +10,8 @@ import WiCANAPI from './api.js'
 import { PROFILES, validateImage } from './profiles.js'
 import { flashFirmware, readFirmware } from './flash.js'
 
-const kernels = { E38: MPC561_KERNEL, E78: E78_KERNEL, E92: E92_KERNEL, GPEC2A: GPEC2A_KERNEL }
+const kernels = { E38: MPC561_KERNEL, E67: E67_KERNEL, E78: E78_KERNEL, E92: E92_KERNEL, GPEC2A: GPEC2A_KERNEL }
+const ecuTypes = Object.keys(kernels)
 const el = id => document.getElementById(id)
 // Developer-console override, deliberately reset on every page load.
 window.forceWriteEntire = false
@@ -18,9 +19,9 @@ let busy = false, backup = null
 let selectedType = 'E78'
 try {
     const savedType = localStorage.getItem('WiCAN.SelectedECU')
-    if (Object.hasOwn(PROFILES, savedType)) selectedType = savedType
+    if (ecuTypes.includes(savedType)) selectedType = savedType
 } catch { /* ECU selection still works when browser storage is unavailable. */ }
-const select = new UISelection({ options: Object.keys(PROFILES).map(type => ({ name: type, value: type })), value: selectedType, selectHidden: true })
+const select = new UISelection({ options: ecuTypes.map(type => ({ name: type, value: type })), value: selectedType, selectHidden: true })
 select.id = 'ecu-type'; select.setAttribute('role', 'combobox'); select.setAttribute('aria-labelledby', 'ecu-label')
 select.setAttribute('aria-haspopup', 'listbox'); select.setAttribute('aria-expanded', 'false'); select.tabIndex = 0
 select.contextMenu.setAttribute('role', 'listbox')
@@ -30,8 +31,8 @@ select.addEventListener('keydown', event => {
     if (busy) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault()
-        const types = Object.keys(PROFILES), direction = event.key === 'ArrowDown' ? 1 : -1
-        select.value = types[(types.indexOf(select.value) + direction + types.length) % types.length]
+        const direction = event.key === 'ArrowDown' ? 1 : -1
+        select.value = ecuTypes[(ecuTypes.indexOf(select.value) + direction + ecuTypes.length) % ecuTypes.length]
     } else if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault(); select.contextMenu.show(); select.setAttribute('aria-expanded', 'true')
     } else if (event.key === 'Escape') select.contextMenu.hide()

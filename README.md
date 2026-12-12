@@ -1,10 +1,10 @@
 # WiCAN ECU Flasher
 
 ESP-IDF firmware for the **MeatPi WiCAN OBD/USB (ESP32-C3)**. It exposes every
-public operation in the pinned ECUService `IECUService` and `UDS` interfaces over
+public operation in the ECUService `IECUService` and `UDS` interfaces over
 HTTP, provides SLCAN on TCP **3333** and ELM327 on TCP **35000**, and serves
 a webpack flashing application from MMROFS. The browser UI
-uses FL0WL0W/JavascriptUI and bundles the latest released E38, E78, E92, and GPEC2A kernels.
+uses FL0WL0W/JavascriptUI and bundles the latest released E38, E67, E78, E92, and GPEC2A kernels.
 
 
 ## E78, E92, and GPEC2A bootpin recovery over BAM CAN
@@ -79,6 +79,11 @@ automatically downloads a timestamped `E78-firmware-â€¦.bin` or `E92-firmware-â€
 An incomplete or failed read does not download a partial file. Known ECC holes
 are returned as `FF` by the kernel. Reading does not erase or program flash.
 Power-cycle the ECU afterwards to restart its firmware.
+
+## E67 kernel
+
+Select **E67** to read or flash a 2 MiB image. The build includes the released
+`Kernel-E67.bin` and uses ECUService from upstream `main`.
 
 ## E38 kernel
 
@@ -659,11 +664,11 @@ as hex, its password, target type, addresses, and timestamp in JSON. Backups
 remain available after reloading the page on the same browser origin.
 
 Each build resolves
-`/releases/latest` for KernelMPC561 (E38), KernelMPC5566 (E78), and KernelMPC5674F
-(E92 and GPEC2A), then downloads and validates the matching `Kernel-E38.bin`,
+`/releases/latest` for KernelMPC561 (E38 and E67), KernelMPC5566 (E78), and KernelMPC5674F
+(E92 and GPEC2A), then downloads and validates the matching `Kernel-E38.bin`, `Kernel-E67.bin`,
 `Kernel-E78.bin`, `Kernel-E92.bin`, and `Kernel-GPEC2A.bin` assets. The shared
 `kernels/bundle.bin.gz` contains a newline-terminated JSON index followed by
-the four binaries in one gzip stream. The index records payload offsets,
+the five binaries in one gzip stream. The index records payload offsets,
 release versions, URLs, sizes, memory layouts, and SHA-256 hashes. Flashing requires no internet connection. SHA-256 runs in
 JavaScript so it works on WiCAN's plain HTTP origin without requiring `crypto.subtle`.
 

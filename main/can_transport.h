@@ -61,6 +61,7 @@ public:
     uint8_t negativeResponseCode = 0;
     bool hasNegativeResponse = false;
     void clearDiagnostics();
+    bool recoverInitialFlowControlTimeout();
     void clearFrames() { client_->clear(); }
     CANServiceManager::Client &client() { return *client_; }
 private:
@@ -75,6 +76,7 @@ private:
     uint32_t rx_, tx_;
     bool extended_;
     std::vector<uint8_t> incoming_;
+    bool initialFlowControlTimeout_ = false;
     size_t expected_ = 0;
     uint8_t next_ = 1;
     int64_t receiveDeadline_ = 0;

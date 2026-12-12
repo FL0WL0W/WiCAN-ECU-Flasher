@@ -8,6 +8,7 @@ const zopfli = require('@gfx/zopfli')
 const ReleaseAssetPlugin = require('./build/ReleaseAssetPlugin.cjs')
 
 module.exports = async (env, argv) => {
+    const mpc561Repo = 'https://github.com/FL0WL0W/KernelMPC561'
     const mpc5674fRepo = 'https://github.com/FL0WL0W/KernelMPC5674F'
     // Keep the two MPC5674F variants adjacent, followed by the MPC5566 image.
     const kernels = await Promise.all([
@@ -23,8 +24,12 @@ module.exports = async (env, argv) => {
             assetName: 'Kernel-E78.bin', define: 'E78_KERNEL', maxSize: 0xC000,
             metadata: { loadAddress: 0x40014000, entryAddress: 0x40014000, initializesRamEcc: true }
         }),
-        ReleaseAssetPlugin.download('https://github.com/FL0WL0W/KernelMPC561', {
+        ReleaseAssetPlugin.download(mpc561Repo, {
             assetName: 'Kernel-E38.bin', define: 'MPC561_KERNEL', maxSize: 0x20000,
+            metadata: { loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000, readOnly: false }
+        }),
+        ReleaseAssetPlugin.download(mpc561Repo, {
+            assetName: 'Kernel-E67.bin', define: 'E67_KERNEL', maxSize: 0x20000,
             metadata: { loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000, readOnly: false }
         })
     ])

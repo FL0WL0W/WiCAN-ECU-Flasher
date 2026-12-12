@@ -16,7 +16,8 @@ FlashStreamResult flashStream(UDS &uds,
     const std::function<void(uint8_t *, size_t)> &read,
     const std::function<void(uint32_t)> &delay,
     const std::function<int64_t()> &now,
-    const std::function<void()> &checkTransport) {
+    const std::function<void()> &checkTransport,
+    const std::function<bool()> &recoverInitialFlowControlTimeout) {
     FlashStreamResult result;
     if (!options.length || options.length % 8 || options.address % 8 || options.length > 0x100000 ||
         uint64_t(options.address) + options.length > (uint64_t(1) << 32)) {
@@ -42,6 +43,12 @@ FlashStreamResult flashStream(UDS &uds,
             auto response = send();
             try { checkTransport(); }
             catch (const std::exception &error) {
+                if (!eraseFailed && retryTimeout && timeouts < 2 && now() < deadline &&
+                    recoverInitialFlowControlTimeout && recoverInitialFlowControlTimeout()) {
+                    ++timeouts;
+                    ++result.retries;
+                    continue;
+                }
                 result.transportError = error.what();
                 return UDSResponse{UDSStatus::Timeout};
             }

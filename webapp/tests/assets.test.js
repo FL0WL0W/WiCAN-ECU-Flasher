@@ -23,12 +23,14 @@ test('kernel bundle index matches its binaries, memory layouts, and release prov
     assert.ok(payloadStart > 0)
     const manifest = JSON.parse(bundle.subarray(0, payloadStart))
     let nextOffset = 0
-    for (const [type, repository, address, maxSize] of [
+    const layouts = [
         ['GPEC2A', 'KernelMPC5674F', 0x40010000, 0x10000],
         ['E92', 'KernelMPC5674F', 0x40010000, 0x20000],
         ['E78', 'KernelMPC5566', 0x40014000, 0xC000],
-        ['E38', 'KernelMPC561', 0x240000, 0x20000]
-    ]) {
+        ['E38', 'KernelMPC561', 0x240000, 0x20000],
+        ['E67', 'KernelMPC561', 0x240000, 0x20000]
+    ]
+    for (const [type, repository, address, maxSize] of layouts) {
         const metadata = manifest[`Kernel-${type}.bin`]
         assert.equal(metadata.offset, nextOffset)
         const start = payloadStart + metadata.offset
@@ -40,12 +42,12 @@ test('kernel bundle index matches its binaries, memory layouts, and release prov
         assert.equal(metadata.loadAddress, address)
         assert.equal(metadata.entryAddress, address)
         assert.ok(metadata.size > 0 && metadata.size <= maxSize)
-        if (type === 'E38') {
+        if (type === 'E38' || type === 'E67') {
             assert.equal(metadata.ramSize, 128 * 1024)
             assert.equal(metadata.readOnly, false)
         }
         nextOffset += bytes.length
     }
-    assert.equal(Object.keys(manifest).length, 4)
+    assert.equal(Object.keys(manifest).length, layouts.length)
     assert.equal(payloadStart + nextOffset, bundle.length)
 })

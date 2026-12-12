@@ -6,11 +6,14 @@ const mpc5674f = {
     eccHoles: [[0x1FFF8, 8], [0x2FFF8, 8]]
 }
 
+const mpc561 = {
+    imageSize: 0x200000, readAddress: 0x00000000, eccHoles: [],
+    kernelAddress: 0x00240000, kernelMaxSize: 0x20000, kernelRamSize: 0x20000
+}
+
 export const PROFILES = Object.freeze({
-    E38: Object.freeze({
-        type: 'E38', imageSize: 0x200000, readAddress: 0x00000000, eccHoles: [],
-        kernelAddress: 0x00240000, kernelMaxSize: 0x20000, kernelRamSize: 0x20000
-    }),
+    E38: Object.freeze({ ...mpc561, type: 'E38' }),
+    E67: Object.freeze({ ...mpc561, type: 'E67' }),
     E78: Object.freeze({
         bamRamSize: 0x20000, bamBaudRate: 200000,
         type: 'E78', imageSize: 0x300000, kernelAddress: 0x40014000, kernelMaxSize: 0xC000,

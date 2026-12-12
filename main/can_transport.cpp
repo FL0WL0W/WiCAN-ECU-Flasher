@@ -226,6 +226,7 @@ bool CANTransport::receive(twai_message_t &message, uint32_t waitMs) {
     message = canFrame(queued); return true;
 }
 void CANTransport::clearDiagnostics() {
+    initialFlowControlTimeout_ = false;
     lastRequestService = lastRequestSubfunction = lastResponseService = negativeResponseCode = 0;
     hasNegativeResponse = false;
 }
@@ -283,6 +284,12 @@ void CANTransport::delayImpl(uint32_t ms) {
         if (receive(message, 1)) frame(message);
     } while (esp_timer_get_time() < deadline);
 }
+bool CANTransport::recoverInitialFlowControlTimeout() {
+    if (!initialFlowControlTimeout_ || failure.empty()) return false;
+    initialFlowControlTimeout_ = false;
+    failure.clear();
+    return true;
+}
 void CANTransport::sendImpl(const void *data, size_t length) {
     if (!data || !length || length > 4095) throw std::invalid_argument("ISO-TP payload must be 1..4095 bytes");
     auto *bytes = static_cast<const uint8_t *>(data);
@@ -308,7 +315,10 @@ void CANTransport::sendImpl(const void *data, size_t length) {
             auto deadline = esp_timer_get_time() + 1000000;
             unsigned waits = 0;
             for (;;) {
-                if (esp_timer_get_time() >= deadline) throw std::runtime_error("ISO-TP flow control timeout");
+                if (esp_timer_get_time() >= deadline) {
+                    initialFlowControlTimeout_ = offset == 6;
+                    throw std::runtime_error("ISO-TP flow control timeout");
+                }
                 twai_message_t m{};
                 if (!receive(m, 1)) continue;
                 if (!m.rtr && m.extd == extended_ && m.identifier == rx_ &&
