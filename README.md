@@ -4,13 +4,14 @@ ESP-IDF firmware for the **MeatPi WiCAN OBD/USB (ESP32-C3)**. It exposes every
 public operation in the pinned ECUService `IECUService` and `UDS` interfaces over
 HTTP, provides SLCAN on TCP **3333** and ELM327 on TCP **35000**, and serves
 a webpack flashing application from MMROFS. The browser UI
-uses FL0WL0W/JavascriptUI and bundles the latest released E38, E78, and E92 kernels.
+uses FL0WL0W/JavascriptUI and bundles the latest released E38, E78, E92, and GPEC2A kernels.
 
 
-## E78 / E92 bootpin recovery over BAM CAN
+## E78, E92, and GPEC2A bootpin recovery over BAM CAN
 
-Select the ECU type and a full firmware image, then select a matching recovery
-backup and use **Flash firmware** in **Recovery backups**. **Add recovery backup**
+For E78 and E92, select the ECU type and a matching recovery backup, then use
+**Read firmware** or **Flash firmware** in **Recovery backups**. Flashing also
+requires a full firmware image. **Add recovery backup**
 accepts the ECU's 16 hexadecimal digit shadow password (an optional `0x` prefix
 is accepted). Password-only entries are identified separately from complete
 shadow backups. The list shows entries for the selected ECU type only; download
@@ -41,7 +42,7 @@ shadow password, `kernelAddress: 0x40014000`, and the aligned `kernelSize`.
 Send consecutive `ecu/WriteMemory` calls beginning at that address. Call
 `ecu/ExecuteMemory` at the entry address after the final write confirms ready.
 
-### E92 recovery
+### E92 and GPEC2A recovery
 
 The GUI opens a fixed 200 kbit/s recovery session and retries at 100 kbit/s
 in a new session if the BAM upload fails. WiCAN downloads the embedded VLE
@@ -50,9 +51,18 @@ through a 4 KiB HTTP buffer, advancing after each matching SBL echo. The
 bridge switches the SRAM mapping to Book E and starts the kernel at
 `0x40010000`.
 
-API clients open an E92 BAM session with `bamBookE: true`, `baudRate: 200000`,
-and the shadow password, then POST the raw released Kernel-E92 binary to
-`/api/instances/<id>/sbl/LoadKernel`. For fallback, open a new session with
+For GPEC2A, select **GPEC2A** and choose the shadow password in the recovery
+panel. Recovery uses **200 kbit/s autobaud**, sending an empty CAN sync frame
+before the password. The kernel uses **500 kbit/s** once running.
+**Read firmware** downloads the full 4 MiB image.
+To recover by flashing, select a full 4 MiB image and click **Flash firmware**.
+The password stays in the page for the current selection. GPEC2A uses
+`Kernel-GPEC2A.bin` and skips shadow backup storage.
+
+API clients open an `E92` or `GPEC2A` session with `mode: "bam"`,
+`bamBookE: true`, `baudRate: 200000`, and the shadow password, then POST
+the raw kernel binary for that ECU to
+`/api/instances/<id>/sbl/LoadKernel`. For E92 fallback, open a new session with
 `baudRate: 100000`. Reuse the successful session for UDS after ready.
 
 ECUService provides the E92 assembly sources and generated payloads. To rebuild
@@ -93,7 +103,7 @@ the kernel polls the internal and ON-device watchdogs every 3 ms.
 
 Webpack downloads `Kernel-E38.bin` from the latest release of
 [KernelMPC561](https://github.com/FL0WL0W/KernelMPC561), verifies its size and
-SHA-256, and emits it with `kernels/MPC561.json` into the browser assets.
+SHA-256, and includes it in the shared kernel bundle.
 If the linked RAM layout changes, update the download metadata in
 `webapp/webpack.config.cjs` and the E38 RAM fields in `webapp/src/profiles.js`
 together. The client rejects a manifest whose memory layout disagrees with the
@@ -310,8 +320,8 @@ The shared device Wi-Fi/restart endpoints are available on both servers; ECU
 instance and operation endpoints return 404 on EFIGenie. The HTTP endpoint matches the Expander's `/upload/<path>` convention:
 
 ```sh
-curl --fail-with-body -X POST http://192.168.80.1/upload/kernels/Kernel-E38.bin.gz \
-  -H 'Content-Type: application/octet-stream' --data-binary @Kernel-E38.bin.gz
+curl --fail-with-body -X POST http://192.168.80.1/upload/kernels/bundle.bin.gz \
+  -H 'Content-Type: application/octet-stream' --data-binary @bundle.bin.gz
 ```
 
 Files must be nonempty and no larger than 1 MiB. Uploads stream through a 4 KiB
@@ -385,7 +395,7 @@ transmissions; the most recent bitrate/mode setting still takes effect.
 ## Sessions and HTTP conventions
 
 Open allocates a service object; it does **not** call `Connect`. Supported
-`type` values are `E38`, `E78`, `E92`, and `GMCAN`. Every session owns its
+`type` values are `E38`, `E78`, `E92`, `GPEC2A` (Book E BAM recovery), and `GMCAN`. Every session owns its
 ECUService, persistent UDS transfer state, ISO-TP transport, baud rate,
 **transmit/send CAN ID (`txId`) and receive CAN ID (`rxId`)**. CAN IDs are
 ISO-TP normal-addressing arbitration IDs; optional `extended: true` selects
@@ -590,7 +600,7 @@ curl --fail-with-body -sS -X POST "$BASE/api/close" \
 
 Developer-console override: set `window.forceWriteEntire = true` before starting
 a flash to rewrite every firmware sector, including sectors whose hashes match.
-This applies to E38/E78/E92, retains descending sector order, shadow backups
+This applies to E38, E78, E92, and GPEC2A, retains descending sector order, shadow backups
 where applicable, and final hash verification. There is no GUI control. The
 flag defaults to `false` on every page load and is never saved to browser storage;
 set it to `false` or refresh the page to restore changed-sector-only flashing.
@@ -648,11 +658,13 @@ are never erased or programmed by this workflow. Backups are stored under
 as hex, its password, target type, addresses, and timestamp in JSON. Backups
 remain available after reloading the page on the same browser origin.
 
-The kernel manifests are generated in `webapp/dist/kernels/`. Each build resolves
+Each build resolves
 `/releases/latest` for KernelMPC561 (E38), KernelMPC5566 (E78), and KernelMPC5674F
-(E92), then downloads and validates the matching `Kernel-E38.bin`,
-`Kernel-E78.bin`, and `Kernel-E92.bin` assets. Manifests record the release version,
-URL, size, and SHA-256. Flashing requires no internet connection. SHA-256 runs in
+(E92 and GPEC2A), then downloads and validates the matching `Kernel-E38.bin`,
+`Kernel-E78.bin`, `Kernel-E92.bin`, and `Kernel-GPEC2A.bin` assets. The shared
+`kernels/bundle.bin.gz` contains a newline-terminated JSON index followed by
+the four binaries in one gzip stream. The index records payload offsets,
+release versions, URLs, sizes, memory layouts, and SHA-256 hashes. Flashing requires no internet connection. SHA-256 runs in
 JavaScript so it works on WiCAN's plain HTTP origin without requiring `crypto.subtle`.
 
 ### JavaScript API client
@@ -774,7 +786,7 @@ WICAN_URL=http://192.168.80.1 npm --prefix webapp run dev
 `webpack.config.cjs` follows EFIGenieEditor's `ReleaseAssetPlugin.cjs`,
 MiniCssExtractPlugin, Terser, and Zopfli compression setup. `webapp/dist` holds
 plain build artifacts for development; `webapp/distGZ` contains a `.gz`
-counterpart for **every** artifact, including all kernels and manifests.
+counterpart for **every** artifact, including the shared kernel bundle.
 The production Flasher folder contains the gzip files; EFIGenie assets may be plain or compressed. Browsers decompress them
 through HTTP `Content-Encoding`; command-line clients should use:
 

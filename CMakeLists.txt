@@ -12,7 +12,7 @@ if(FLASHER_BUILD_WEBAPP)
     add_custom_target(web-assets
         COMMAND ${NPM_EXECUTABLE} run build
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/webapp
-        COMMENT "Building webpack UI with E78, E92, and MPC561 kernels"
+        COMMENT "Building webpack UI and bundled kernels"
         USES_TERMINAL)
     set(FLASHER_WEB_ASSETS "${CMAKE_SOURCE_DIR}/webapp/distGZ")
 else()

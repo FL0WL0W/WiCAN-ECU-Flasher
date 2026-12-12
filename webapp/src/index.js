@@ -10,7 +10,7 @@ import WiCANAPI from './api.js'
 import { PROFILES, validateImage } from './profiles.js'
 import { flashFirmware, readFirmware } from './flash.js'
 
-const kernels = { E38: MPC561_KERNEL, E78: E78_KERNEL, E92: E92_KERNEL }
+const kernels = { E38: MPC561_KERNEL, E78: E78_KERNEL, E92: E92_KERNEL, GPEC2A: GPEC2A_KERNEL }
 const el = id => document.getElementById(id)
 // Developer-console override, deliberately reset on every page load.
 window.forceWriteEntire = false
@@ -56,6 +56,14 @@ const downloadBackup = button('Download backup', 'backup-control', () => {
     download(JSON.stringify(backup, null, 2), `${backup.type}-shadow-${backup.savedAt.replace(/[:.]/g, '-')}.json`, 'application/json')
 }, 'secondary')
 const recoveryFlash = button('Flash firmware', 'recovery-flash-control', () => run(true), 'primary')
+const recoveryRead = button('Read firmware', 'recovery-read-control', () => runRead({ recoveryBackup: backup }), 'secondary')
+const directPassword = el('direct-recovery-password')
+function directRecoveryOptions() {
+    return { recoveryPassword: directPassword.value }
+}
+const directRead = button('Read firmware', 'direct-read-control', () => runRead(directRecoveryOptions()), 'secondary')
+const directFlash = button('Flash firmware', 'direct-flash-control', () => run(false, directRecoveryOptions()), 'primary')
+directPassword.addEventListener('change', update)
 function disabled(button, value) { button.setAttribute('aria-disabled', String(value)); button.tabIndex = value ? -1 : 0 }
 function update() {
     const type = select.value, profile = PROFILES[type], kernel = kernels[type], file = el('firmware-file').files[0]
@@ -71,23 +79,30 @@ function update() {
             validateImage(type, { byteLength: file.size })
             valid = true
         }
-        el('file-validation').textContent = profile.readOnly ? 'E38 firmware read only; flashing is not available.' : valid ? `${type} image ready · ${profile.imageSize / 0x100000} MiB full firmware` : `Select a full ${type} image to flash, or read firmware from the ECU.`
+        el('file-validation').textContent = profile.readOnly ? 'E38 firmware read only; flashing is not available.' : valid ? `${type} image ready · ${profile.imageSize / 0x100000} MiB full firmware` : `Select a full ${type} image${profile.recoveryOnly ? ' for BAM recovery.' : ' to flash, or read firmware from the ECU.'}`
         el('file-validation').classList.remove('error')
     } catch (error) { el('file-validation').textContent = error.message; el('file-validation').classList.add('error') }
     disabled(recoveryFlash, busy || !valid || !backup || backup.type !== type);
     disabled(downloadBackup, busy || !backup);
     el('recovery-add').disabled = busy; el('recovery-password').disabled = busy;
     el('recovery-backups').disabled = busy;
-    const automaticRecovery = type === 'E92';
-    el('bam-e92-recovery').hidden = !automaticRecovery;
-    el('backup-panel').hidden = !profile.bamRamSize;
-    disabled(flash, busy || !valid); disabled(read, busy); disabled(browse, busy || Boolean(profile.readOnly))
+    el('bam-booke-recovery').hidden = !profile.bookERecovery;
+    el('backup-panel').hidden = !profile.bamRamSize || profile.recoveryOnly;
+    el('direct-recovery-panel').hidden = !profile.recoveryOnly;
+    const passwordSelected = Boolean(directPassword.value)
+    directPassword.disabled = busy
+    disabled(recoveryRead, busy || !backup || backup.type !== type)
+    disabled(directRead, busy || !passwordSelected)
+    disabled(directFlash, busy || !passwordSelected || !valid)
+    flash.hidden = read.hidden = Boolean(profile.recoveryOnly);
+    disabled(flash, busy || !valid || Boolean(profile.recoveryOnly)); disabled(read, busy || Boolean(profile.recoveryOnly)); disabled(browse, busy || Boolean(profile.readOnly))
     el('firmware-file').disabled = busy
     select.inert = busy; select.tabIndex = busy ? -1 : 0
     select.setAttribute('aria-disabled', String(busy))
     if (busy) select.contextMenu.hide()
 }
 select.addEventListener('change', () => {
+    directPassword.value = ''
     try { localStorage.setItem('WiCAN.SelectedECU', select.value) } catch { /* Keep selection usable without persistence. */ }
     restoreBackups()
     update()
@@ -103,6 +118,7 @@ function showBackup(value) {
 function restoreBackups(preferred) {
     const list = el('recovery-backups')
     list.replaceChildren()
+    if (PROFILES[select.value].recoveryOnly) { showBackup(null); return }
     try {
         const saved = recoveryBackups(localStorage, select.value)
         for (const [i, value] of saved.entries()) {
@@ -157,14 +173,14 @@ function setSteps(operation) {
         : ['Load kernel', PROFILES[select.value].shadow ? 'Save shadow block' : 'Read sector hashes', 'Flash changed blocks', 'Verify hashes']
     for (const [i, step] of [...el('steps').children].entries()) step.textContent = labels[i]
 }
-async function runRead() {
+async function runRead(recoveryOptions = {}) {
     if (busy) return
     const type = select.value
     setSteps('read')
     busy = true; update(); el('progress-panel').hidden = false
     el('status').classList.remove('error'); el('phase').textContent = 'Reading'
     try {
-        const result = await readFirmware({ type, kernelMetadata: kernels[type], onProgress: progress })
+        const result = await readFirmware({ type, kernelMetadata: kernels[type], onProgress: progress, ...recoveryOptions })
         download(result.image, `${type}-${result.memory}-${result.savedAt.replace(/[:.]/g, '-')}.bin`)
         el('phase').textContent = 'Read complete'
     } catch (error) {
@@ -173,8 +189,8 @@ async function runRead() {
         el('status').classList.add('error')
     } finally { busy = false; update() }
 }
-async function run(recovery = false) {
-    if (busy || (recovery ? recoveryFlash : flash).getAttribute('aria-disabled') === 'true') return
+async function run(recovery = false, recoveryOptions = {}) {
+    if (busy || (recoveryOptions.recoveryPassword !== undefined ? directFlash : recovery ? recoveryFlash : flash).getAttribute('aria-disabled') === 'true') return
     const file = el('firmware-file').files[0], type = select.value
     setSteps('flash')
     busy = true; update(); el('progress-panel').hidden = false
@@ -183,7 +199,7 @@ async function run(recovery = false) {
         const image = new Uint8Array(await file.arrayBuffer())
         const result = await flashFirmware({ type, image, kernelMetadata: kernels[type], onProgress: progress, onBackup: showBackup,
             forceWriteEntire: window.forceWriteEntire === true,
-            ...(recovery ? { recoveryBackup: backup } : {}) })
+            ...recoveryOptions, ...(recovery ? { recoveryBackup: backup } : {}) })
         el('phase').textContent = 'Verified'
         el('backup-state').textContent = result.backup ? 'Saved' : 'Not applicable'
         el('status').textContent += ` ${result.writtenBlocks} blocks written, ${result.skippedBlocks} unchanged.`

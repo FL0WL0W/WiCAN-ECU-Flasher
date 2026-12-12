@@ -18,7 +18,7 @@ export function kernelWriteChunks(image, address) {
 }
 export async function loadKernel(api, profile, kernel, report, wait = sleep) {
     if (profile.bamBookE) {
-        report(`Loading E92 recovery kernel at ${profile.bamBaudRate / 1000} kbit/s`, 0.04)
+        report(`Loading ${profile.type} recovery kernel at ${profile.bamBaudRate / 1000} kbit/s`, 0.04)
         await api.LoadBookEKernel(kernel)
         return
     }
@@ -120,22 +120,20 @@ export function planFlash(image, blocks, profile) {
     })
 }
 
-/** Full image flash. No UDS operations occur before ECU ExecuteMemory succeeds. */
-export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = globalThis.fetch,
-    apiFactory = options => new WiCANAPI(options), baseURL = '', storage = globalThis.localStorage,
-    onProgress = () => {}, onBackup = () => {}, wait = sleep, forceWriteEntire = false, recoveryBackup }) {
-    const profile = validateImage(type, image)
-    onProgress({ message: 'Checking bundled kernel', progress: 0 })
+async function openKernelSession(profile, { kernelMetadata, fetchImpl, apiFactory, baseURL,
+    recoveryBackup, recoveryPassword, report, wait }) {
     let kernel = await fetchKernel(profile, kernelMetadata, fetchImpl, baseURL)
     let recoveryOptions = {}, loadProfile = profile
-    if (recoveryBackup) {
-        if (!profile.bamRamSize || recoveryBackup.type !== type) throw new Error('Recovery backup must match the selected E78 or E92 ECU')
-        const shadowPassword = normalizePassword(recoveryBackup.password)
+    if (recoveryBackup && (!profile.bamRamSize || profile.recoveryOnly || recoveryBackup.type !== profile.type))
+        throw new Error('Recovery backup must match the selected ECU')
+    const password = recoveryBackup?.password ?? (profile.recoveryOnly ? recoveryPassword : undefined)
+    if (profile.recoveryOnly || recoveryBackup) {
+        const shadowPassword = normalizePassword(password)
         const direct = kernelMetadata.initializesRamEcc === true
-        if (type === 'E92') {
-            if (!direct) throw new Error('E92 recovery requires a RAM ECC-initializing kernel')
+        if (profile.bookERecovery) {
+            if (!direct) throw new Error(`${profile.type} recovery requires a RAM ECC-initializing kernel`)
             loadProfile = { ...profile, bam: true, bamBookE: true }
-            recoveryOptions = { mode: 'bam', shadowPassword, bamBookE: true }
+            recoveryOptions = { mode: 'bam', shadowPassword, bamBookE: true, ...(profile.recoveryOnly ? { bamAutobaud: true } : {}) }
         } else {
             kernel = bamPayload(profile, kernel, { initializesRamEcc: direct })
             const kernelAddress = direct ? profile.kernelAddress : 0x40000000
@@ -143,11 +141,9 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
             recoveryOptions = { mode: 'bam', shadowPassword, kernelAddress, kernelSize: kernel.length }
         }
     }
-    const open = baudRate => apiFactory({ ...recoveryOptions, baseURL, type, baudRate, txId: 0x7E0, rxId: 0x7E8, fetchImpl })
-    const report = (message, progress) => onProgress({ message, progress })
-    let baudRate = recoveryBackup ? profile.bamBaudRate : 500000
+    const open = baudRate => apiFactory({ ...recoveryOptions, baseURL, type: profile.type, baudRate, txId: 0x7E0, rxId: 0x7E8, fetchImpl })
+    let baudRate = loadProfile.bam ? profile.bamBaudRate : 500000
     let api = open(baudRate)
-    let failure
     try {
         for (let attempt = 0; ; ++attempt) {
             await api.ready
@@ -157,12 +153,31 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
             } catch (error) {
                 const reset = error.restartUpload === true
                 const bamFailed = error.httpStatus === 502 && error.stage === 'BAM SBL upload'
-                if (!loadProfile.bamBookE || attempt >= 4 || (!reset && !bamFailed)) throw error
+                const retryBam = bamFailed && !profile.recoveryOnly
+                if (!loadProfile.bamBookE || attempt >= 4 || (!reset && !retryBam)) throw error
                 await api.Close()
-                if (bamFailed) baudRate = 100000
+                if (retryBam) baudRate = 100000
                 api = open(baudRate)
             }
         }
+        return api
+    } catch (error) {
+        try { await api.Close() } catch { /* Preserve the loader error. */ }
+        throw error
+    }
+}
+
+/** Full image flash. No UDS operations occur before ECU ExecuteMemory succeeds. */
+export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = globalThis.fetch,
+    apiFactory = options => new WiCANAPI(options), baseURL = '', storage = globalThis.localStorage,
+    onProgress = () => {}, onBackup = () => {}, wait = sleep, forceWriteEntire = false, recoveryBackup, recoveryPassword }) {
+    const profile = validateImage(type, image)
+    onProgress({ message: 'Checking bundled kernel', progress: 0 })
+    const report = (message, progress) => onProgress({ message, progress })
+    const api = await openKernelSession(profile, { kernelMetadata, fetchImpl, apiFactory, baseURL,
+        recoveryBackup, recoveryPassword, report, wait })
+    let failure
+    try {
         let backup
         if (profile.shadow) {
             report('Reading and saving shadow block', 0.14)
@@ -227,7 +242,9 @@ async function fetchKernel(profile, kernelMetadata, fetchImpl, baseURL) {
         throw new Error('Bundled kernel memory layout does not match the selected ECU')
     const response = await fetchImpl(`${baseURL}/${kernelMetadata.path}`, { cache: 'no-store' })
     if (!response.ok) throw new Error(`Unable to load bundled kernel: HTTP ${response.status}`)
-    const kernel = new Uint8Array(await response.arrayBuffer())
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    const kernel = kernelMetadata.offset === undefined ? bytes
+        : bytes.subarray(kernelMetadata.offset, kernelMetadata.offset + kernelMetadata.size)
     if (!kernel.length || kernel.length > profile.kernelMaxSize || kernel.length !== kernelMetadata.size || hash(kernel) !== kernelMetadata.sha256)
         throw new Error('Bundled kernel size or SHA-256 check failed')
     return kernel
@@ -261,18 +278,16 @@ export async function uploadMemory(api, address, length, { label = 'firmware', o
  * erase or download/programming requests are issued. */
 export async function readFirmware({ type, kernelMetadata, fetchImpl = globalThis.fetch,
     apiFactory = options => new WiCANAPI(options), baseURL = '',
-    onProgress = () => {}, wait = sleep }) {
+    onProgress = () => {}, wait = sleep, recoveryBackup, recoveryPassword }) {
     const profile = PROFILES[type]
-    if (!profile) throw new Error('Select E38, E78, or E92')
+    if (!profile) throw new Error('Select a supported ECU type')
     const report = (message, progress) => onProgress({ message, progress })
     const memory = 'firmware'
     report('Checking bundled kernel', 0)
-    const kernel = await fetchKernel(profile, kernelMetadata, fetchImpl, baseURL)
-    const api = apiFactory({ baseURL, type, baudRate: 500000, txId: 0x7E0, rxId: 0x7E8, fetchImpl })
+    const api = await openKernelSession(profile, { kernelMetadata, fetchImpl, apiFactory, baseURL,
+        recoveryBackup, recoveryPassword, report, wait })
     let failure
     try {
-        await api.ready
-        await loadKernel(api, profile, kernel, report, wait)
         report(`Reading ${type} ${memory}`, 0.14)
         const image = await uploadMemory(api, profile.readAddress ?? 0, profile.imageSize, {
             label: memory,

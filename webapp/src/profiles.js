@@ -1,3 +1,11 @@
+const mpc5674f = {
+    bamRamSize: 0x40000, bamTailSize: 16, bamBaudRate: 200000, bookERecovery: true,
+    imageSize: 0x400000, kernelAddress: 0x40010000, kernelMaxSize: 0x20000,
+    // Flash A shadow, with the BAM password at 0x00FFFDD8.
+    shadow: { address: 0x00FFC000, length: 0x4000, passwordOffset: 0x3DD8 },
+    eccHoles: [[0x1FFF8, 8], [0x2FFF8, 8]]
+}
+
 export const PROFILES = Object.freeze({
     E38: Object.freeze({
         type: 'E38', imageSize: 0x200000, readAddress: 0x00000000, eccHoles: [],
@@ -9,17 +17,12 @@ export const PROFILES = Object.freeze({
         shadow: { address: 0x00FFFC00, length: 0x400, passwordOffset: 0x1D8 },
         eccHoles: [[0x3FE0, 0x20], [0x1FFE0, 0x20]]
     }),
-    E92: Object.freeze({
-        bamRamSize: 0x40000, bamTailSize: 16, bamBaudRate: 200000,
-        type: 'E92', imageSize: 0x400000, kernelAddress: 0x40010000, kernelMaxSize: 0x20000,
-        // MPC5674F Flash A shadow; BAM password at 0x00FFFDD8–0x00FFFDDF.
-        shadow: { address: 0x00FFC000, length: 0x4000, passwordOffset: 0x3DD8 },
-        eccHoles: [[0x1FFF8, 8], [0x2FFF8, 8]]
-    })
+    E92: Object.freeze({ ...mpc5674f, type: 'E92' }),
+    GPEC2A: Object.freeze({ ...mpc5674f, type: 'GPEC2A', recoveryOnly: true, shadow: undefined, kernelMaxSize: 0x10000 })
 })
 export function validateImage(type, bytes) {
     const profile = PROFILES[type]
-    if (!profile) throw new Error('Select E38, E78, or E92')
+    if (!profile) throw new Error('Select a supported ECU type')
     if (profile.readOnly) throw new Error(`${type} supports firmware reads only; flashing is not available`)
     if (bytes.byteLength !== profile.imageSize)
         throw new Error(`${type} requires a full ${profile.imageSize / 0x100000} MiB .bin image (${profile.imageSize.toLocaleString('en-US')} bytes)`)

@@ -14,7 +14,7 @@ export function recoveryBackups(storage, type) {
     return saved.filter(backup => backup.type === type)
 }
 export function addRecoveryBackup(storage, type, password, now = () => new Date()) {
-    if (!PROFILES[type]?.bamRamSize) throw new Error('BAM recovery supports E78 and E92')
+    if (!PROFILES[type]?.bamRamSize || PROFILES[type].recoveryOnly) throw new Error('BAM recovery requires a supported ECU')
     password = normalizePassword(password)
     const saved = JSON.parse(storage.getItem(BACKUP_KEY) || '[]')
     if (!Array.isArray(saved)) throw new Error('Invalid saved recovery backups')

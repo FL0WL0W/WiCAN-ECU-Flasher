@@ -1,41 +1,40 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { hash } from '../src/flash.js'
 
-test('every webpack asset has an identical gzip counterpart; release manifests match binaries', () => {
-    let count = 0, total = 0
-    function visit(directory) {
-        for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
-            const full = path.join(directory, item.name)
-            if (item.isDirectory()) { visit(full); continue }
-            const relative = path.relative('dist', full)
-            const plain = fs.readFileSync(full), packed = fs.readFileSync(path.join('distGZ', relative + '.gz'))
-            assert.deepEqual(gunzipSync(packed), plain)
-            total += packed.length; count++
-        }
+test('every webpack asset has an identical gzip counterpart', () => {
+    const assets = ['index.html', 'app.js', 'app.css', 'kernels/bundle.bin']
+    assert.deepEqual(fs.readdirSync('distGZ/kernels'), ['bundle.bin.gz'])
+    let total = 0
+    for (const asset of assets) {
+        const plain = fs.readFileSync(`dist/${asset}`)
+        const packed = fs.readFileSync(`distGZ/${asset}.gz`)
+        assert.deepEqual(gunzipSync(packed), plain)
+        total += packed.length
     }
-    visit('dist')
-    assert.equal(count, 9) // HTML, JS, CSS, three kernels, three manifests
     assert.ok(total < 0x180000)
-    for (const type of ['E78', 'E92', 'MPC561']) {
-        const manifest = JSON.parse(fs.readFileSync(`dist/kernels/${type}.json`))
-        const bytes = fs.readFileSync(`dist/${manifest.path}`)
-        assert.equal(bytes.length, manifest.size)
-        assert.equal(hash(bytes), manifest.sha256)
-        if (type === 'E92') assert.match(manifest.releaseURL, /KernelMPC5674F/)
-    }
 })
 
-test('release kernels retain their expected memory layouts and provenance', () => {
-    for (const [manifest, type, repository, address, maxSize] of [
-        ['E78', 'E78', 'KernelMPC5566', 0x40014000, 0xC000],
-        ['MPC561', 'E38', 'KernelMPC561', 0x240000, 0x20000]
+test('kernel bundle index matches its binaries, memory layouts, and release provenance', () => {
+    const bundle = fs.readFileSync('dist/kernels/bundle.bin')
+    const payloadStart = bundle.indexOf(10) + 1
+    assert.ok(payloadStart > 0)
+    const manifest = JSON.parse(bundle.subarray(0, payloadStart))
+    let nextOffset = 0
+    for (const [type, repository, address, maxSize] of [
+        ['GPEC2A', 'KernelMPC5674F', 0x40010000, 0x10000],
+        ['E92', 'KernelMPC5674F', 0x40010000, 0x20000],
+        ['E78', 'KernelMPC5566', 0x40014000, 0xC000],
+        ['E38', 'KernelMPC561', 0x240000, 0x20000]
     ]) {
-        const metadata = JSON.parse(fs.readFileSync(`dist/kernels/${manifest}.json`))
-        assert.equal(metadata.path, `kernels/Kernel-${type}.bin`)
+        const metadata = manifest[`Kernel-${type}.bin`]
+        assert.equal(metadata.offset, nextOffset)
+        const start = payloadStart + metadata.offset
+        const bytes = bundle.subarray(start, start + metadata.size)
+        assert.equal(bytes.length, metadata.size)
+        assert.equal(hash(bytes), metadata.sha256)
         assert.ok(metadata.releaseURL.startsWith(`https://github.com/FL0WL0W/${repository}/releases/tag/`))
         assert.ok(metadata.version)
         assert.equal(metadata.loadAddress, address)
@@ -45,5 +44,8 @@ test('release kernels retain their expected memory layouts and provenance', () =
             assert.equal(metadata.ramSize, 128 * 1024)
             assert.equal(metadata.readOnly, false)
         }
+        nextOffset += bytes.length
     }
+    assert.equal(Object.keys(manifest).length, 4)
+    assert.equal(payloadStart + nextOffset, bundle.length)
 })

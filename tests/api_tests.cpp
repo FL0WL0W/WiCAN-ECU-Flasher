@@ -462,15 +462,18 @@ int main() {
         fake::onStart = {}; fake::onTransmit = {};
         request("/api/close", "{\"instanceId\":\"" + id + "\"}");
     }
+    assert(request("/api/open", R"({"type":"GPEC2A"})").status == "400 Bad Request");
+    assert(request("/api/open", R"({"type":"GPEC2A","mode":"bam","baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF"})").status == "400 Bad Request");
     constexpr unsigned sblFrames = sizeof(E92TinySbl) / 8;
     constexpr unsigned bridgeFrames = sizeof(E92BookEBridge) / 8;
     constexpr unsigned streamFrames = 8192 + bridgeFrames;
     const std::string bookEOptions = R"({"type":"E92","mode":"bam","bamBookE":true,"baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF"})";
     // The caller selects the BAM rate. WiCAN streams without added pacing
     // and switches locally to receive kernel ready at 500k.
-    for (unsigned rate : {200000U, 100000U}) {
+    for (unsigned rate : {200000U, 100000U, 250000U, 400000U}) {
         auto options = bookEOptions;
         options.replace(options.find("200000"), 6, std::to_string(rate));
+        if (rate != 200000) options.replace(options.find("E92"), 3, "GPEC2A");
         auto opened = request("/api/open", options);
         assert(opened.status == "201 Created");
         auto json = response(opened);
@@ -508,6 +511,28 @@ int main() {
         assert(cJSON_GetObjectItem(report.get(), "canAckedFrames")->valueint == int(streamFrames));
         assert(fake::rate == 500000);
         fake::onStart = {}; fake::onTransmit = {};
+        request("/api/close", "{\"instanceId\":\"" + id + "\"}");
+    }
+    {
+        auto opened = request("/api/open", R"({"type":"GPEC2A","mode":"bam","bamBookE":true,"bamAutobaud":true,"baudRate":200000,"shadowPassword":"FEEDFACECAFEBEEF"})");
+        assert(opened.status == "201 Created");
+        auto json = response(opened);
+        const std::string id = cJSON_GetObjectItem(json.get(), "instanceId")->valuestring;
+        unsigned frames = 0;
+        int64_t syncTime = 0;
+        fake::onTransmit = [&](const twai_message_t &frame) {
+            assert(fake::rate == 200000 && frame.ss);
+            if (frames++ == 0) {
+                assert(frame.identifier == 0x000 && frame.data_length_code == 0);
+                syncTime = fake::now;
+            } else {
+                assert(frame.identifier == 0x011 && frame.data_length_code == 8);
+                assert(fake::now - syncTime >= 20000);
+            }
+        };
+        auto loaded = binaryRequestTest("/api/instances/" + id + "/sbl/LoadKernel", "kernel");
+        assert(loaded.status == "502 Bad Gateway" && frames == 2);
+        fake::onTransmit = {};
         request("/api/close", "{\"instanceId\":\"" + id + "\"}");
     }
     // A BAM password echo stops the stream and tells the caller to reconnect.

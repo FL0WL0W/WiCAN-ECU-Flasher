@@ -2,8 +2,7 @@ const { createHash } = require('node:crypto')
 
 // Resolve once per webpack invocation, including webpack-dev-server/watch.
 module.exports = class ReleaseAssetPlugin {
-    static async download(url, { assetName, outputPath = assetName,
-        manifestPath = `${outputPath}.json`, define, maxSize = Infinity, metadata = {} }) {
+    static async download(url, { assetName, define, maxSize = Infinity, metadata = {} }) {
         const endpoint = new URL(url)
         if(endpoint.hostname === 'github.com') {
             const [owner, repository] = endpoint.pathname.split('/').filter(Boolean)
@@ -28,29 +27,37 @@ module.exports = class ReleaseAssetPlugin {
             throw new Error(`${assetName} exceeds the maximum size of ${maxSize} bytes`)
         if(asset.digest && asset.digest !== `sha256:${sha256}`)
             throw new Error(`Release checksum does not match ${assetName}`)
-        return new ReleaseAssetPlugin(bytes, {
-            ...metadata, ...metadata, path: outputPath, version: release.tag_name,
-            releaseURL: release.html_url, sha256, size: bytes.length
-        }, { define, manifestPath })
+        return { bytes, assetName, define, metadata: {
+            ...metadata, version: release.tag_name, releaseURL: release.html_url, sha256, size: bytes.length
+        } }
     }
 
-    constructor(bytes, metadata, { define, manifestPath }) {
-        this.bytes = bytes
-        this.metadata = metadata
-        this.define = define
-        this.manifestPath = manifestPath
+    constructor(kernels) {
+        this.kernels = kernels
     }
 
     apply(compiler) {
-        if(this.define)
-            new compiler.webpack.DefinePlugin({ [this.define]: JSON.stringify(this.metadata) }).apply(compiler)
+        const path = 'kernels/bundle.bin'
+        const manifest = {}
+        let offset = 0
+        for (const { assetName, bytes, metadata } of this.kernels) {
+            manifest[assetName] = { ...metadata, offset }
+            offset += bytes.length
+        }
+
+        // A newline-terminated JSON index precedes the concatenated binaries.
+        // Index offsets are relative to the first byte after the newline.
+        const index = Buffer.from(JSON.stringify(manifest) + '\n')
+        const definitions = Object.fromEntries(this.kernels.map(({ assetName, define }) => [
+            define, JSON.stringify({ ...manifest[assetName], path, offset: index.length + manifest[assetName].offset })
+        ]))
+        new compiler.webpack.DefinePlugin(definitions).apply(compiler)
         compiler.hooks.thisCompilation.tap('ReleaseAssetPlugin', compilation => {
             compilation.hooks.processAssets.tap({
                 name: 'ReleaseAssetPlugin', stage: compiler.webpack.Compilation.PROCESS_ASSETS_STAGE_ADDITIONAL
             }, () => {
                 const { RawSource } = compiler.webpack.sources
-                compilation.emitAsset(this.metadata.path, new RawSource(this.bytes))
-                compilation.emitAsset(this.manifestPath, new RawSource(JSON.stringify(this.metadata, null, 2)))
+                compilation.emitAsset(path, new RawSource(Buffer.concat([index, ...this.kernels.map(kernel => kernel.bytes)])))
             })
         })
     }

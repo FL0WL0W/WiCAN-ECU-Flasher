@@ -155,7 +155,7 @@ test('broadcast rejection stops before programming mode or RAM loading', async (
     assert.equal(d.events.includes('execute'),false)
 })
 
-for (const type of Object.keys(PROFILES)) test(`${type}: programming-session NRC 0x22 continues through RAM load and kernel execution`, async () => {
+for (const type of Object.keys(PROFILES).filter(type => !PROFILES[type].recoveryOnly)) test(`${type}: programming-session NRC 0x22 continues through RAM load and kernel execution`, async () => {
     const d = device(type)
     d.api.ecu.EnableProgrammingMode = async () => {
         d.events.push('program')
@@ -184,7 +184,7 @@ test('RAM failure after ignored programming-session NRC 0x22 still stops executi
 })
 
 const e38Metadata = { ...metadata, loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000 }
-for (const type of Object.keys(PROFILES)) test(`${type}: forceWriteEntire rewrites every matching sector in descending order and verifies`, async () => {
+for (const type of Object.keys(PROFILES).filter(type => !PROFILES[type].recoveryOnly)) test(`${type}: forceWriteEntire rewrites every matching sector in descending order and verifies`, async () => {
     const d = device(type, { matches: true })
     const result = await flashFirmware({ type, image: d.image, kernelMetadata: type === 'E38' ? e38Metadata : metadata,
         fetchImpl: kernelFetch, apiFactory: () => d.api, storage: storage(), onBackup: d.onBackup,
@@ -231,7 +231,7 @@ test('E38 reports sector hash verification failures and closes the session', asy
     assert.equal(d.events.at(-1), 'close')
 })
 
-for (const type of ['E78', 'E92']) test(`${type}: recovery reuses shadow backup, block programming and verification after BAM`, async () => {
+for (const type of ['E78', 'E92', 'GPEC2A']) test(`${type}: recovery programs and verifies blocks after BAM`, async () => {
     const d = device(type, { programmingTimeout: false })
     const writes = []
     d.api.ecu.WriteMemory = async ({ address, data }) => { writes.push({ address, length: data.length }); return {} }
@@ -239,13 +239,16 @@ for (const type of ['E78', 'E92']) test(`${type}: recovery reuses shadow backup,
     let options
     const result = await flashFirmware({ type, image: d.image, kernelMetadata: { ...metadata, initializesRamEcc: true },
         fetchImpl: kernelFetch, storage: storage(), apiFactory: value => { options = value; return d.api },
-        onBackup: d.onBackup, recoveryBackup: { type, password: 'FEEDFACECAFEBEEF' } })
+        onBackup: d.onBackup, ...(type === 'GPEC2A'
+            ? { recoveryPassword: 'FEEDFACECAFEBEEF' }
+            : { recoveryBackup: { type, password: 'FEEDFACECAFEBEEF' } }) })
     assert.equal(options.mode, 'bam')
     assert.equal(options.baudRate, 200000)
-    assert.equal(Boolean(options.bamBookE), type === 'E92')
+    assert.equal(Boolean(options.bamAutobaud), type === 'GPEC2A')
+    assert.equal(Boolean(options.bamBookE), type !== 'E78')
     assert.equal(options.shadowPassword, 'FEEDFACECAFEBEEF')
     assert.ok(!d.events.includes('unlock') && !d.events.includes('suppress') && !d.events.includes('program'))
-    if (type === 'E92') {
+    if (type !== 'E78') {
         assert.deepEqual(writes, [{ length: kernel.length }])
     } else {
         assert.equal(options.kernelAddress, PROFILES[type].kernelAddress)
@@ -253,7 +256,8 @@ for (const type of ['E78', 'E92']) test(`${type}: recovery reuses shadow backup,
         assert.equal(writes[0].address, PROFILES[type].kernelAddress)
         assert.equal(writes.reduce((sum, w) => sum + w.length, 0), options.kernelSize)
     }
-    assert.ok(result.backup)
+    assert.equal(Boolean(result.backup), type !== 'GPEC2A')
+    assert.equal(d.events.includes('shadow'), type !== 'GPEC2A')
     assert.ok(result.writtenBlocks > 0)
     assert.equal(d.events.filter(e => e === 'map').length, 2)
 })

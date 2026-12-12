@@ -89,7 +89,7 @@ for (const failure of ['empty', 'sequence', 'oversized', 'transport', 'exit']) t
 test('bad ECU type or corrupt kernel does not open a session', async () => {
     let opened = false
     const options = { kernelMetadata, fetchImpl, apiFactory: () => { opened = true } }
-    await assert.rejects(readFirmware({ ...options, type: 'GMCAN' }), /Select E38, E78, or E92/)
+    await assert.rejects(readFirmware({ ...options, type: 'GMCAN' }), /Select a supported ECU type/)
     await assert.rejects(readFirmware({ ...options, type: 'E78', kernelMetadata: { ...kernelMetadata, sha256: '0'.repeat(64) } }), /SHA-256/)
     assert.equal(opened, false)
 })
@@ -107,4 +107,38 @@ for (const address of [0x00800000, 0x003FC430]) test(`E38 rejects mismatched ker
         ...kernelMetadata, loadAddress: address, entryAddress: address, ramSize: 0x20000
     }, fetchImpl, apiFactory: () => { opened = true } }), /memory layout/)
     assert.equal(opened, false)
+})
+
+test('GPEC2A reads the full image over BAM at 200 kbit/s with autobaud using the entered password', async () => {
+    const type = 'GPEC2A', d = device(type), rates = []
+    d.api.LoadBookEKernel = async bytes => {
+        assert.deepEqual(bytes, kernel)
+        d.events.push('execute')
+    }
+    const bundle = new Uint8Array(kernel.length + 24)
+    bundle.set(kernel, 12)
+    const result = await readFirmware({ type, kernelMetadata: { ...kernelMetadata, offset: 12, initializesRamEcc: true },
+        recoveryPassword: '0xfeedfacecafebeef', fetchImpl: async () => new Response(bundle), apiFactory: options => {
+            assert.equal(options.mode, 'bam')
+            assert.equal(options.bamBookE, true)
+            assert.equal(options.bamAutobaud, true)
+            assert.equal(options.shadowPassword, 'FEEDFACECAFEBEEF')
+            rates.push(options.baudRate)
+            return d.api
+        } })
+    assert.deepEqual(rates, [200000])
+    assert.deepEqual(result.image, d.image)
+    assert.deepEqual(d.events, ['execute', 'upload', 'exit', 'close'])
+})
+
+test('GPEC2A BAM upload failure does not fall back to another rate', async () => {
+    const rates = []
+    const failure = Object.assign(new Error('BAM upload failed'), { httpStatus: 502, stage: 'BAM SBL upload' })
+    await assert.rejects(readFirmware({ type: 'GPEC2A', recoveryPassword: 'FEEDFACECAFEBEEF',
+        kernelMetadata: { ...kernelMetadata, initializesRamEcc: true }, fetchImpl,
+        apiFactory: ({ baudRate }) => {
+            rates.push(baudRate)
+            return { LoadBookEKernel: async () => { throw failure }, Close: async () => {} }
+        } }), /BAM upload failed/)
+    assert.deepEqual(rates, [200000])
 })

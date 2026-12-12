@@ -59,10 +59,10 @@ export default class WiCANAPI {
     constructor({ baseURL = '', type = 'E78', baudRate = 500000, txId = 0x7E0,
         rxId = 0x7E8, extended = false, responseTimeoutMs = 1000,
         responsePendingTimeoutMs = 10000, requestTimeoutMs = 120000,
-        fetchImpl = globalThis.fetch, mode = 'stock', shadowPassword, kernelSize, kernelAddress, bamBookE = false } = {}) {
+        fetchImpl = globalThis.fetch, mode = 'stock', shadowPassword, kernelSize, kernelAddress, bamBookE = false, bamAutobaud = false } = {}) {
         this.baseURL = baseURL.replace(/\/$/, '')
         this.options = { type, baudRate, txId, rxId, extended, responseTimeoutMs, responsePendingTimeoutMs,
-            ...(mode === 'stock' ? {} : { mode, shadowPassword, kernelSize, kernelAddress, ...(bamBookE ? { bamBookE } : {}) }) }
+            ...(mode === 'stock' ? {} : { mode, shadowPassword, kernelSize, kernelAddress, ...(bamBookE ? { bamBookE } : {}), ...(bamAutobaud ? { bamAutobaud } : {}) }) }
         this.requestTimeoutMs = requestTimeoutMs
         // Window.fetch requires its Window receiver when called as a method.
         this.fetch = fetchImpl.bind(globalThis)

@@ -8,21 +8,24 @@ const zopfli = require('@gfx/zopfli')
 const ReleaseAssetPlugin = require('./build/ReleaseAssetPlugin.cjs')
 
 module.exports = async (env, argv) => {
+    const mpc5674fRepo = 'https://github.com/FL0WL0W/KernelMPC5674F'
+    // Keep the two MPC5674F variants adjacent, followed by the MPC5566 image.
     const kernels = await Promise.all([
+        ReleaseAssetPlugin.download(mpc5674fRepo, {
+            assetName: 'Kernel-GPEC2A.bin', define: 'GPEC2A_KERNEL', maxSize: 0x10000,
+            metadata: { loadAddress: 0x40010000, entryAddress: 0x40010000, initializesRamEcc: true }
+        }),
+        ReleaseAssetPlugin.download(mpc5674fRepo, {
+            assetName: 'Kernel-E92.bin', define: 'E92_KERNEL', maxSize: 0x20000,
+            metadata: { loadAddress: 0x40010000, entryAddress: 0x40010000, initializesRamEcc: true }
+        }),
         ReleaseAssetPlugin.download('https://github.com/FL0WL0W/KernelMPC5566', {
-            assetName: 'Kernel-E78.bin', outputPath: 'kernels/Kernel-E78.bin',
-            manifestPath: 'kernels/E78.json', define: 'E78_KERNEL', maxSize: 0xC000,
+            assetName: 'Kernel-E78.bin', define: 'E78_KERNEL', maxSize: 0xC000,
             metadata: { loadAddress: 0x40014000, entryAddress: 0x40014000, initializesRamEcc: true }
         }),
         ReleaseAssetPlugin.download('https://github.com/FL0WL0W/KernelMPC561', {
-            assetName: 'Kernel-E38.bin', outputPath: 'kernels/Kernel-E38.bin',
-            manifestPath: 'kernels/MPC561.json', define: 'MPC561_KERNEL', maxSize: 0x20000,
+            assetName: 'Kernel-E38.bin', define: 'MPC561_KERNEL', maxSize: 0x20000,
             metadata: { loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000, readOnly: false }
-        }),
-        ReleaseAssetPlugin.download('https://github.com/FL0WL0W/KernelMPC5674F', {
-            assetName: 'Kernel-E92.bin', outputPath: 'kernels/Kernel-E92.bin',
-            manifestPath: 'kernels/E92.json', define: 'E92_KERNEL', maxSize: 0x20000,
-            metadata: { loadAddress: 0x40010000, entryAddress: 0x40010000, initializesRamEcc: true }
         })
     ])
     return {
@@ -38,7 +41,7 @@ module.exports = async (env, argv) => {
             { test: /\.css$/, use: [MiniCssExtractPlugin.loader, 'css-loader'] }
         ] },
         plugins: [
-            ...kernels,
+            new ReleaseAssetPlugin(kernels),
             new MiniCssExtractPlugin({ filename: 'app.css' }),
             new HtmlWebpackPlugin({ template: path.resolve(__dirname, 'src/index.html'), title: 'WiCAN ECU Flasher' }),
             ...(argv.mode === 'production' ? [

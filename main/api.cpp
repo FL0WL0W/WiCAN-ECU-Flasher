@@ -192,7 +192,7 @@ struct Instance {
     ECUService_BAM *bam = nullptr;
     UDS uds;
     std::vector<UDSFlashBlock> flashBlocks;
-    bool bamBookE = false, bamKernelReady = false;
+    bool bamBookE = false, bamAutobaud = false, bamKernelReady = false;
     Instance(std::string id, std::string type, uint32_t baud, uint32_t rx, uint32_t tx,
              bool extended, uint32_t timeout, uint32_t pending, const Args &options)
         : id(id), type(type), baud(baud), rx(rx), tx(tx), extended(extended),
@@ -201,8 +201,12 @@ struct Instance {
         auto delay = [this](uint32_t ms) { transport.delay(ms); };
         if (options.get("mode") && options.string("mode") != "stock" && options.string("mode") != "bam")
             bad("mode must be stock or bam");
+        bamAutobaud = options.boolean("bamAutobaud");
+        if (bamAutobaud && (type != "GPEC2A" || baud != 200000 ||
+                           !options.get("mode") || options.string("mode") != "bam" || !options.boolean("bamBookE")))
+            bad("BAM autobaud requires GPEC2A Book E recovery at 200 kbit/s");
         if (options.get("mode") && options.string("mode") == "bam") {
-            if (type != "E78" && type != "E92") bad("BAM recovery requires E78 or E92");
+            if (type != "E78" && type != "E92" && type != "GPEC2A") bad("BAM recovery requires E78, E92, or GPEC2A");
             if (extended) bad("BAM requires standard CAN identifiers");
             auto password = options.bytes("shadowPassword");
             if (password.size() != 8) bad("shadowPassword must contain exactly 8 bytes");
@@ -210,8 +214,13 @@ struct Instance {
                 if ((password[i] == 0 && password[i+1] == 0) || (password[i] == 255 && password[i+1] == 255))
                     bad("BAM password halfwords must not be 0000 or FFFF");
             bamBookE = options.boolean("bamBookE");
-            if (bamBookE && (type != "E92" || (baud != 200000 && baud != 100000)))
-                bad("E92 Book E recovery requires fixed 200 or 100 kbit/s");
+            if (type == "GPEC2A" && !bamBookE) bad("GPEC2A requires Book E BAM recovery");
+            if (bamBookE && type == "GPEC2A") {
+                if (baud != 100000 && baud != 200000 && baud != 250000 && baud != 400000)
+                    bad("GPEC2A Book E recovery requires 100, 200, 250, or 400 kbit/s");
+            } else if (bamBookE && (type != "E92" || (baud != 200000 && baud != 100000))) {
+                bad("E92 Book E recovery requires 200 or 100 kbit/s");
+            }
             auto size = bamBookE ? uint32_t(sizeof(E92TinySbl)) : options.u32("kernelSize");
             auto address = bamBookE ? e92SblAddress : options.u32("kernelAddress", 0x40000000, false);
             const uint32_t entry = type == "E78" ? 0x40014000 : 0x40010000;
@@ -242,6 +251,7 @@ struct Instance {
         else if (type == "E38") ecu = std::make_unique<ECUService_E38>(&transport, delay);
         else if (type == "E78") ecu = std::make_unique<ECUService_E78>(&transport, delay);
         else if (type == "E92") ecu = std::make_unique<ECUService_E92>(&transport, delay);
+        else if (type == "GPEC2A") bad("GPEC2A requires Book E BAM recovery");
         else if (type == "GMCAN") ecu = std::make_unique<ECUService_GMCAN>(&transport, delay);
         else bad("type must be E38, E78, E92, or GMCAN");
     }
@@ -561,9 +571,9 @@ esp_err_t handle(httpd_req_t *req) {
     const bool wantBinary=binaryResponseRequested(req);
     try {
         if (family == "sbl") {
-            if (!s.bamBookE || !binary) bad("LoadKernel requires an E92 Book E recovery session and a binary kernel");
+            if (!s.bamBookE || !binary) bad("LoadKernel requires a Book E recovery session and a binary kernel");
             if (!req->content_len || req->content_len > 0x10000)
-                bad("E92 kernel must fit in 64 KiB");
+                bad("Book E kernel must fit in 64 KiB");
 
             std::vector<uint8_t> kernelBuffer(std::min(size_t(4096), size_t(req->content_len)));
             size_t kernelOffset = 0, bufferedBytes = kernelBuffer.size();
@@ -576,6 +586,12 @@ esp_err_t handle(httpd_req_t *req) {
                 }
                 std::copy_n(kernelBuffer.data() + (offset - kernelOffset), count, dest);
             };
+            if (s.bamAutobaud) {
+                // The ROM detects bitrate from this frame before enabling CAN.
+                // It may neither ACK nor echo the frame.
+                s.bamCan->Send({0x000, 0}, {}, 0);
+                s.transport.delay(20);
+            }
             const auto result = s.bam->LoadBookEKernel(req->content_len, readKernel);
             const bool ready = result.complete && s.finishBamLoad();
             const auto &stats = s.bamCan->stats();
@@ -605,7 +621,7 @@ esp_err_t handle(httpd_req_t *req) {
             auto length = a.u32("length");
             if (!length || length > 0x100000 || length % 8 || req->content_len != length)
                 bad("binary body must equal a complete aligned flash block, at most 1 MiB");
-            if (s.type != "E38" && s.type != "E78" && s.type != "E92") bad("block streaming requires E38, E78, or E92");
+            if (s.type != "E38" && s.type != "E78" && s.type != "E92" && s.type != "GPEC2A") bad("block streaming requires E38, E78, E92, or GPEC2A");
             auto limit = s.type == "E38" ? 0x200000u : s.type == "E78" ? 0x300000u : 0x400000u;
             if (uint64_t(address) + length > limit) bad("flash block outside ECU firmware address space");
             auto block = std::find_if(s.flashBlocks.begin(), s.flashBlocks.end(), [&](const auto &b) {
