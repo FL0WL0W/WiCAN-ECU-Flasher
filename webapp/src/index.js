@@ -21,7 +21,7 @@ try {
     const savedType = localStorage.getItem('WiCAN.SelectedECU')
     if (ecuTypes.includes(savedType)) selectedType = savedType
 } catch { /* ECU selection still works when browser storage is unavailable. */ }
-const select = new UISelection({ options: ecuTypes.map(type => ({ name: type, value: type })), value: selectedType, selectHidden: true })
+const select = new UISelection({ options: ecuTypes.map(type => ({ name: PROFILES[type].label ?? type, value: type })), value: selectedType, selectHidden: true })
 select.id = 'ecu-type'; select.setAttribute('role', 'combobox'); select.setAttribute('aria-labelledby', 'ecu-label')
 select.setAttribute('aria-haspopup', 'listbox'); select.setAttribute('aria-expanded', 'false'); select.tabIndex = 0
 select.contextMenu.setAttribute('role', 'listbox')

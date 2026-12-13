@@ -256,7 +256,7 @@ test('E38 reports sector hash verification failures and closes the session', asy
     assert.equal(d.events.at(-1), 'close')
 })
 
-for (const type of ['E78', 'E92', 'GPEC2A']) test(`${type}: recovery programs and verifies blocks after BAM`, async () => {
+for (const type of ['E39', 'E78', 'E92', 'GPEC2A']) test(`${type}: recovery programs and verifies blocks after BAM`, async () => {
     const d = device(type, { programmingTimeout: false })
     const writes = []
     d.api.ecu.WriteMemory = async ({ address, data }) => { writes.push({ address, length: data.length }); return {} }
@@ -268,12 +268,13 @@ for (const type of ['E78', 'E92', 'GPEC2A']) test(`${type}: recovery programs an
             ? { recoveryPassword: 'FEEDFACECAFEBEEF' }
             : { recoveryBackup: { type, password: 'FEEDFACECAFEBEEF' } }) })
     assert.equal(options.mode, 'bam')
-    assert.equal(options.baudRate, 200000)
+    assert.equal(options.baudRate, type === 'E39' ? 400000 : 200000)
     assert.equal(Boolean(options.bamAutobaud), type === 'GPEC2A')
-    assert.equal(Boolean(options.bamBookE), type !== 'E78')
+    const bookE = type === 'E92' || type === 'GPEC2A'
+    assert.equal(Boolean(options.bamBookE), bookE)
     assert.equal(options.shadowPassword, 'FEEDFACECAFEBEEF')
     assert.ok(!d.events.includes('unlock') && !d.events.includes('suppress') && !d.events.includes('program'))
-    if (type !== 'E78') {
+    if (bookE) {
         assert.deepEqual(writes, [{ length: kernel.length }])
     } else {
         assert.equal(options.kernelAddress, PROFILES[type].kernelAddress)

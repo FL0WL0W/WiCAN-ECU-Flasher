@@ -208,7 +208,8 @@ struct Instance {
                            !options.get("mode") || options.string("mode") != "bam" || !options.boolean("bamBookE")))
             bad("BAM autobaud requires GPEC2A Book E recovery at 200 kbit/s");
         if (options.get("mode") && options.string("mode") == "bam") {
-            if (type != "E78" && type != "E92" && type != "GPEC2A") bad("BAM recovery requires E78, E92, or GPEC2A");
+            const bool mpc5566 = type == "E39" || type == "E78";
+            if (!mpc5566 && type != "E92" && type != "GPEC2A") bad("BAM recovery requires E39, E78, E92, or GPEC2A");
             if (extended) bad("BAM requires standard CAN identifiers");
             auto password = options.bytes("shadowPassword");
             if (password.size() != 8) bad("shadowPassword must contain exactly 8 bytes");
@@ -225,11 +226,11 @@ struct Instance {
             }
             auto size = bamBookE ? uint32_t(sizeof(E92TinySbl)) : options.u32("kernelSize");
             auto address = bamBookE ? e92SblAddress : options.u32("kernelAddress", 0x40000000, false);
-            const uint32_t entry = type == "E78" ? 0x40014000 : 0x40010000;
-            const uint32_t maximum = type == "E78" ? 0xC000 : 0x20000;
+            const uint32_t entry = type == "E39" ? 0x40008000 : type == "E78" ? 0x40014000 : 0x40010000;
+            const uint32_t maximum = type == "E39" ? 0x10000 : type == "E78" ? 0xC000 : 0x20000;
             // Accept legacy padded uploads while updated clients load the
             // ECC-initializing kernel directly at its linked entry address.
-            const uint32_t legacySize = type == "E78" ? 0x20000 : 0x3FFF0;
+            const uint32_t legacySize = mpc5566 ? 0x20000 : 0x3FFF0;
             const auto echoTimeout = options.number("bamEchoTimeoutMs", 1000, 20, false);
             if (!echoTimeout) bad("BAM echo timeout must be positive");
             if (!bamBookE) {

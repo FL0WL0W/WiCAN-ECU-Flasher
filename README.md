@@ -9,7 +9,7 @@ uses FL0WL0W/JavascriptUI and bundles the latest released E38, E67, E78, E92, an
 
 ## E78, E92, and GPEC2A bootpin recovery over BAM CAN
 
-For E78 and E92, select the ECU type and a matching recovery backup, then use
+For E39/E39A, E78, and E92, select the ECU type and a matching recovery backup, then use
 **Read firmware** or **Flash firmware** in **Recovery backups**. Flashing also
 requires a full firmware image. **Add recovery backup**
 accepts the ECU's 16 hexadecimal digit shadow password (an optional `0x` prefix
@@ -31,14 +31,16 @@ next frame. The ROM starts execution after the last frame. WiCAN waits for
 ISO-TP `0x99` at 500 kbit/s before reading the shadow backup or programming
 firmware.
 
-### E78 recovery
+### E39/E39A and E78 recovery
 
-The GUI uploads the released kernel directly at `0x40014000` using 200 kbit/s.
+The GUI uploads the released E39/E39A kernel to `0x40008000` at 400 kbit/s
+and the E78 kernel to `0x40014000` at 200 kbit/s.
 The released kernel initializes its own RAM ECC, so the image needs only
 8-byte alignment.
 
-API clients open an E78 session with `mode: "bam"`, `baudRate: 200000`, the
-shadow password, `kernelAddress: 0x40014000`, and the aligned `kernelSize`.
+API clients open an `E39` or `E78` session with `mode: "bam"`, the
+corresponding `baudRate` (400000 for E39, 200000 for E78), the shadow password,
+the load address as `kernelAddress`, and the aligned `kernelSize`.
 Send consecutive `ecu/WriteMemory` calls beginning at that address. Call
 `ecu/ExecuteMemory` at the entry address after the final write confirms ready.
 
