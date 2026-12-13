@@ -161,10 +161,15 @@ async function openKernelSession(profile, { kernelMetadata, fetchImpl, apiFactor
             } catch (error) {
                 const reset = error.restartUpload === true
                 const bamFailed = error.httpStatus === 502 && error.stage === 'BAM SBL upload'
-                const retryBam = bamFailed && !profile.recoveryOnly
-                if (!loadProfile.bamBookE || attempt >= 4 || (!reset && !retryBam)) throw error
+                const useE92Fallback = bamFailed && profile.type === 'E92'
+                const streamInterrupted = error.httpStatus === 502 && error.frames > error.sblEchoedFrames
+                const fixedRate = profile.type === 'E39' || profile.type === 'E78'
+                const retryFixedRate = fixedRate && (bamFailed || streamInterrupted)
+                if (!loadProfile.bamBookE || attempt >= 4 || (!reset && !useE92Fallback && !retryFixedRate)) throw error
                 await api.Close()
-                if (retryBam) baudRate = 100000
+                if (useE92Fallback) baudRate = 100000
+                if (fixedRate)
+                    report(`Retrying ${profile.label ?? profile.type} BAM at ${baudRate / 1000} kbit/s (attempt ${attempt + 2} of 5)`, 0.04)
                 api = open(baudRate)
             }
         }

@@ -91,7 +91,11 @@ function update() {
     el('recovery-backups').disabled = busy;
     el('recovery-add-form').hidden = !bamRecovery
     el('bootpin-recovery').hidden = !bamRecovery
-    el('bam-booke-recovery').hidden = !profile.bookERecovery;
+    const bookEHint = el('bam-booke-recovery');
+    bookEHint.hidden = !profile.bookERecovery;
+    bookEHint.textContent = profile.type === 'E39' || profile.type === 'E78'
+        ? `Bootpin recovery loads the SBL and kernel at ${profile.bamBaudRate / 1000} kbit/s. The kernel then switches to 500 kbit/s.`
+        : 'Book E recovery loads the SBL and kernel at fixed 200 kbit/s, with 100 kbit/s fallback. The kernel then switches to 500 kbit/s.';
     el('backup-panel').hidden = !profile.shadow || profile.recoveryOnly;
     el('backup-title').textContent = bamRecovery ? 'Recovery backups' : 'Shadow backups'
     el('direct-recovery-panel').hidden = !profile.recoveryOnly;

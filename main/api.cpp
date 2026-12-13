@@ -13,6 +13,8 @@
 #include "bam_can_adapter.h"
 #include "ECUService_BAM.h"
 #include "E92BookELoader.h"
+#include "E39BookELoader.h"
+#include "E78BookELoader.h"
 #include "UDS.h"
 #include "cJSON.h"
 #include "esp_http_server.h"
@@ -218,14 +220,22 @@ struct Instance {
                     bad("BAM password halfwords must not be 0000 or FFFF");
             bamBookE = options.boolean("bamBookE");
             if (type == "GPEC2A" && !bamBookE) bad("GPEC2A requires Book E BAM recovery");
-            if (bamBookE && type == "GPEC2A") {
+            const bool e39BookE = bamBookE && type == "E39";
+            const bool e78BookE = bamBookE && type == "E78";
+            if (e39BookE) {
+                if (baud != 400000) bad("E39 Book E recovery requires 400 kbit/s");
+            } else if (e78BookE) {
+                if (baud != 200000) bad("E78 Book E recovery requires 200 kbit/s");
+            } else if (bamBookE && type == "GPEC2A") {
                 if (baud != 100000 && baud != 200000 && baud != 250000 && baud != 400000)
                     bad("GPEC2A Book E recovery requires 100, 200, 250, or 400 kbit/s");
             } else if (bamBookE && (type != "E92" || (baud != 200000 && baud != 100000))) {
                 bad("E92 Book E recovery requires 200 or 100 kbit/s");
             }
-            auto size = bamBookE ? uint32_t(sizeof(E92TinySbl)) : options.u32("kernelSize");
-            auto address = bamBookE ? e92SblAddress : options.u32("kernelAddress", 0x40000000, false);
+            const auto sblSize = e39BookE ? sizeof(E39TinySbl) : e78BookE ? sizeof(E78TinySbl) : sizeof(E92TinySbl);
+            const auto sblAddress = e39BookE ? E39SblAddress : e78BookE ? E78SblAddress : e92SblAddress;
+            auto size = bamBookE ? uint32_t(sblSize) : options.u32("kernelSize");
+            auto address = bamBookE ? sblAddress : options.u32("kernelAddress", 0x40000000, false);
             const uint32_t entry = type == "E39" ? 0x40008000 : type == "E78" ? 0x40014000 : 0x40010000;
             const uint32_t maximum = type == "E39" ? 0x10000 : type == "E78" ? 0xC000 : 0x20000;
             // Accept legacy padded uploads while updated clients load the
@@ -577,8 +587,10 @@ esp_err_t handle(httpd_req_t *req) {
     try {
         if (family == "sbl") {
             if (!s.bamBookE || !binary) bad("LoadKernel requires a Book E recovery session and a binary kernel");
-            if (!req->content_len || req->content_len > 0x10000)
-                bad("Book E kernel must fit in 64 KiB");
+            const auto capacity = s.type == "E39" ? E39SblKernelCapacity :
+                s.type == "E78" ? E78SblKernelCapacity : 0x10000u;
+            if (!req->content_len || req->content_len > capacity)
+                bad(s.type + " Book E kernel must fit in " + std::to_string(capacity / 1024) + " KiB");
 
             std::vector<uint8_t> kernelBuffer(std::min(size_t(4096), size_t(req->content_len)));
             size_t kernelOffset = 0, bufferedBytes = kernelBuffer.size();

@@ -270,22 +270,43 @@ for (const type of ['E39', 'E78', 'E92', 'GPEC2A']) test(`${type}: recovery prog
     assert.equal(options.mode, 'bam')
     assert.equal(options.baudRate, type === 'E39' ? 400000 : 200000)
     assert.equal(Boolean(options.bamAutobaud), type === 'GPEC2A')
-    const bookE = type === 'E92' || type === 'GPEC2A'
-    assert.equal(Boolean(options.bamBookE), bookE)
+    assert.equal(options.bamBookE, true)
     assert.equal(options.shadowPassword, 'FEEDFACECAFEBEEF')
     assert.ok(!d.events.includes('unlock') && !d.events.includes('suppress') && !d.events.includes('program'))
-    if (bookE) {
-        assert.deepEqual(writes, [{ length: kernel.length }])
-    } else {
-        assert.equal(options.kernelAddress, PROFILES[type].kernelAddress)
-        assert.equal(options.kernelSize, Math.ceil(kernel.length / 8) * 8)
-        assert.equal(writes[0].address, PROFILES[type].kernelAddress)
-        assert.equal(writes.reduce((sum, w) => sum + w.length, 0), options.kernelSize)
-    }
+    assert.deepEqual(writes, [{ length: kernel.length }])
     assert.equal(Boolean(result.backup), type !== 'GPEC2A')
     assert.equal(d.events.includes('shadow'), type !== 'GPEC2A')
     assert.ok(result.writtenBlocks > 0)
     assert.equal(d.events.filter(e => e === 'map').length, 2)
+})
+for (const [type, baud] of [['E39', 400000], ['E78', 200000]]) test(`${type} retries BAM and interrupted SBL streams at ${baud / 1000} kbit/s`, async () => {
+    const d = device(type)
+    const failures = [
+        { stage: 'BAM SBL upload' },
+        { stage: 'Book E kernel ready', frames: 2, sblEchoedFrames: 1 }
+    ]
+    const rates = []
+    let closed = 0
+    d.api.LoadBookEKernel = async () => d.events.push('execute')
+
+    await flashFirmware({ type, image: d.image, kernelMetadata: { ...metadata, initializesRamEcc: true },
+        fetchImpl: kernelFetch, storage: storage(), onBackup: d.onBackup,
+        recoveryBackup: { type, password: 'FEEDFACECAFEBEEF' },
+        apiFactory: options => {
+            assert.equal(closed, rates.length)
+            rates.push(options.baudRate)
+            const failure = failures.shift()
+            if (!failure) return d.api
+            return {
+                ready: Promise.resolve(),
+                LoadBookEKernel: async () => {
+                    throw Object.assign(new Error('No echo'), { httpStatus: 502, ...failure })
+                },
+                Close: async () => { ++closed }
+            }
+        } })
+    assert.deepEqual(rates, [baud, baud, baud])
+    assert.ok(d.events.includes('map'))
 })
 test('E92 GUI opens a new 100 kbit/s session after a failed 200 kbit/s BAM upload', async () => {
     const d = device('E92')

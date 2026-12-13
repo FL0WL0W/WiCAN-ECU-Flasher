@@ -33,16 +33,19 @@ firmware.
 
 ### E39/E39A and E78 recovery
 
-The GUI uploads the released E39/E39A kernel to `0x40008000` at 400 kbit/s
-and the E78 kernel to `0x40014000` at 200 kbit/s.
-The released kernel initializes its own RAM ECC, so the image needs only
-8-byte alignment.
+For E39/E39A, WiCAN sends a VLE secondary loader to `0x40007000`
+at 400 kbit/s. The loader services the watchdog while WiCAN streams the kernel
+to `0x40008000`, padded to 44 KiB. The stream begins with the shared VLE-to-Book-E
+bridge just below the kernel entry. WiCAN then switches to 500 kbit/s for the
+kernel's ready response. API clients open an `E39` session with
+`mode: "bam"`, `bamBookE: true`, `baudRate: 400000`, and the shadow password,
+then POST the binary kernel to `/api/instances/<id>/sbl/LoadKernel`.
 
-API clients open an `E39` or `E78` session with `mode: "bam"`, the
-corresponding `baudRate` (400000 for E39, 200000 for E78), the shadow password,
-the load address as `kernelAddress`, and the aligned `kernelSize`.
-Send consecutive `ecu/WriteMemory` calls beginning at that address. Call
-`ecu/ExecuteMemory` at the entry address after the final write confirms ready.
+For E78, WiCAN sends a VLE secondary loader to `0x40013000` at
+200 kbit/s, then streams the bridge and the kernel linked at `0x40014000`.
+The kernel stream is padded to 48 KiB. API clients use the same endpoint
+with type `E78` and `baudRate: 200000`. E39/E39A and E78 recovery can
+restart BAM at the same rate up to four times after an upload interruption.
 
 ### E92 and GPEC2A recovery
 

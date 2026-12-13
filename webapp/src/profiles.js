@@ -12,7 +12,7 @@ const mpc561 = {
 }
 
 const mpc5566 = {
-    imageSize: 0x300000, kernelAddress: 0x40014000, kernelMaxSize: 0xC000,
+    imageSize: 0x300000, kernelAddress: 0x40014000, kernelMaxSize: 0xC000, bookERecovery: true,
     shadow: { address: 0x00FFFC00, length: 0x400, passwordOffset: 0x1D8 },
     eccHoles: [[0x3FE0, 0x20], [0x1FFE0, 0x20]]
 }
