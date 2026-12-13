@@ -17,7 +17,7 @@ test('every webpack asset has an identical gzip counterpart', () => {
     assert.ok(total < 0x180000)
 })
 
-test('kernel bundle index matches its binaries, memory layouts, and release provenance', () => {
+test('kernel bundle index matches its binaries, memory layouts, and provenance', () => {
     const bundle = fs.readFileSync('dist/kernels/bundle.bin')
     const payloadStart = bundle.indexOf(10) + 1
     assert.ok(payloadStart > 0)
@@ -28,7 +28,8 @@ test('kernel bundle index matches its binaries, memory layouts, and release prov
         ['E92', 'KernelMPC5674F', 0x40010000, 0x20000],
         ['E78', 'KernelMPC5566', 0x40014000, 0xC000],
         ['E38', 'KernelMPC561', 0x240000, 0x20000],
-        ['E67', 'KernelMPC561', 0x240000, 0x20000]
+        ['E67', 'KernelMPC561', 0x240000, 0x20000],
+        ['E39', 'KernelMPC5566', 0x40008000, 0x10000]
     ]
     for (const [type, repository, address, maxSize] of layouts) {
         const metadata = manifest[`Kernel-${type}.bin`]
@@ -37,7 +38,13 @@ test('kernel bundle index matches its binaries, memory layouts, and release prov
         const bytes = bundle.subarray(start, start + metadata.size)
         assert.equal(bytes.length, metadata.size)
         assert.equal(hash(bytes), metadata.sha256)
-        assert.ok(metadata.releaseURL.startsWith(`https://github.com/FL0WL0W/${repository}/releases/tag/`))
+        const localPath = process.env[`${type}_KERNEL_PATH`]
+        if (localPath) {
+            assert.equal(metadata.version, 'Local build')
+            assert.deepEqual(bytes, fs.readFileSync(localPath))
+        } else if (metadata.version !== 'Local build') {
+            assert.ok(metadata.releaseURL.startsWith(`https://github.com/FL0WL0W/${repository}/releases/tag/`))
+        }
         assert.ok(metadata.version)
         assert.equal(metadata.loadAddress, address)
         assert.equal(metadata.entryAddress, address)

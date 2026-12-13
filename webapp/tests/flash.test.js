@@ -12,12 +12,18 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
     const profile = PROFILES[type], events = []
     const image = new Uint8Array(profile.imageSize)
     for (let i = 0; i < image.length; ++i) image[i] = i % 251
+    if (matches) for (const [start, length] of profile.eccHoles) image.fill(255, start, start + length)
     const current = image.slice(); if (!matches) { current[0] ^= 1; current[0x20000] ^= 1 }
     const shadow = new Uint8Array(profile.shadow?.length ?? 0).fill(0xA5)
     if (profile.shadow) shadow.set([1, 2, 3, 4, 5, 6, 7, 8], profile.shadow.passwordOffset)
     let mode, readOffset = 0, maps = 0, hasBackup = false, transferCount = 0
     let address = 0
-    const regions = profile.kernelRamSize ? Array.from({ length: 46 }, (_, id) => {
+    const regions = type === 'E39' ? [0x4000, 0xc000, 0xc000, 0x4000, 0x10000, 0x10000,
+        ...Array(22).fill(0x20000)].map((length, id) => {
+        const block = { id, address, length }
+        address += length
+        return block
+    }) : profile.kernelRamSize ? Array.from({ length: 46 }, (_, id) => {
         const block = { id, address, length: id < 8 || id >= 38 ? 0x2000 : 0x10000 }
         address += block.length
         return block
@@ -31,6 +37,7 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
             assert.equal(events.filter(e => e === 'map').length, 1)
             const block = regions.find(b => b.id === blockId)
             assert.equal(address, block.address); assert.equal(data.length, block.length)
+            assert.deepEqual(data, image.subarray(address, address + data.length))
             events.push(['erase', blockId]); events.push(['binary-stream', blockId, data.length])
             current.fill(255, address, address + data.length)
             current.set(data, address)
@@ -70,7 +77,7 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
 
         }
     }
-    return { api, events, image, profile, onBackup(backup) { hasBackup = true; events.push('backup'); assert.equal(backup.password, '0102030405060708') }, get transfers() { return transferCount } }
+    return { api, events, image, profile, blockMap, onBackup(backup) { hasBackup = true; events.push('backup'); assert.equal(backup.password, '0102030405060708') }, get transfers() { return transferCount } }
 }
 function planFlashBytes(image, block, profile) {
     const bytes = image.slice(block.address, block.address + block.length)
@@ -184,7 +191,7 @@ test('RAM failure after ignored programming-session NRC 0x22 still stops executi
 })
 
 const e38Metadata = { ...metadata, loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000 }
-for (const type of Object.keys(PROFILES).filter(type => !PROFILES[type].recoveryOnly)) test(`${type}: forceWriteEntire rewrites every matching sector in descending order and verifies`, async () => {
+for (const type of Object.keys(PROFILES).filter(type => !PROFILES[type].recoveryOnly && type !== 'E39')) test(`${type}: forceWriteEntire rewrites every matching sector in descending order and verifies`, async () => {
     const d = device(type, { matches: true })
     const result = await flashFirmware({ type, image: d.image, kernelMetadata: d.profile.kernelRamSize ? e38Metadata : metadata,
         fetchImpl: kernelFetch, apiFactory: () => d.api, storage: storage(), onBackup: d.onBackup,
@@ -196,6 +203,24 @@ for (const type of Object.keys(PROFILES).filter(type => !PROFILES[type].recovery
         Array.from({ length: blocks }, (_, i) => ['erase', blocks-1-i]))
     assert.equal(d.events.filter(e => e === 'map').length, 2)
     if (d.profile.shadow) assert.ok(d.events.indexOf('backup') < d.events.findIndex(e => Array.isArray(e) && e[0] === 'erase'))
+    assert.equal(d.events.at(-1), 'close')
+})
+for (const type of ['E39', 'E78', 'E92']) test(type + ': writes original ECC bytes and masks only for verification', async () => {
+    const d = device(type, { matches: true })
+    const [address, length] = d.profile.eccHoles[0]
+    d.image.fill(0xA5, address, address + length)
+    const map = d.blockMap()
+    const plan = planFlash(d.image, map, d.profile)
+    const [changed] = plan.filter(block => block.changed)
+    assert.ok(changed)
+    assert.equal(changed.sha256, hash(d.image.subarray(changed.block.address, changed.block.address + changed.block.length)))
+    const result = await flashFirmware({ type, image: d.image, kernelMetadata: metadata,
+        fetchImpl: kernelFetch, apiFactory: () => d.api, storage: storage(), onBackup: d.onBackup,
+        wait: async () => {} })
+    assert.equal(result.writtenBlocks, 1)
+    assert.equal(result.skippedBlocks, map.length - 1)
+    assert.deepEqual(d.events.filter(e => Array.isArray(e) && e[0] === 'erase'), [['erase', changed.block.id]])
+    assert.equal(d.events.filter(e => e === 'map').length, 2)
     assert.equal(d.events.at(-1), 'close')
 })
 test('forceWriteEntire retains final hash verification failures', async () => {

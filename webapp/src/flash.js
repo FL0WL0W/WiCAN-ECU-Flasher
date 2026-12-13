@@ -101,7 +101,7 @@ export function validateBlockMap(blocks, profile) {
     for (const b of sorted) {
         if (!Number.isInteger(b.id) || b.id < 0 || b.id > 255 || ids.has(b.id) || !Number.isInteger(b.address) ||
             !Number.isInteger(b.length) || b.address !== end || b.length <= 0 || b.length % 8 ||
-            b.address + b.length > profile.imageSize || !/^[0-9a-f]{64}$/i.test(b.sha256))
+            b.address + b.length > profile.imageSize || !/^[0-9a-f]{64}$/i.test(b.sha256 ?? ''))
             throw new Error('Flash block map does not match the selected ECU image')
         ids.add(b.id); end += b.length
     }
@@ -111,13 +111,21 @@ export function validateBlockMap(blocks, profile) {
 export function planFlash(image, blocks, profile) {
     return validateBlockMap(blocks, profile).map(block => {
         const data = image.slice(block.address, block.address + block.length)
-        for (const [address, length] of profile.eccHoles) {
-            const start = Math.max(address, block.address), end = Math.min(address + length, block.address + block.length)
-            if (end > start) data.fill(255, start - block.address, end - block.address)
-        }
         const sha = hash(data)
         return { block, data, sha256: sha, changed: sha !== block.sha256.toLowerCase() }
     })
+}
+
+function verificationHash(data, block, profile) {
+    let bytes = data
+    for (const [address, length] of profile.eccHoles) {
+        const start = Math.max(address, block.address)
+        const end = Math.min(address + length, block.address + block.length)
+        if (end <= start) continue
+        if (bytes === data) bytes = data.slice()
+        bytes.fill(0xFF, start - block.address, end - block.address)
+    }
+    return hash(bytes)
 }
 
 async function openKernelSession(profile, { kernelMetadata, fetchImpl, apiFactory, baseURL,
@@ -205,7 +213,7 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
         const verified = validateBlockMap((await api.uds.GetFlashBlockMap()).blocks, profile)
         for (const expected of plan) {
             const actual = verified.find(b => b.id === expected.block.id)
-            if (!actual || actual.address !== expected.block.address || actual.length !== expected.block.length || actual.sha256.toLowerCase() !== expected.sha256)
+            if (!actual || actual.address !== expected.block.address || actual.length !== expected.block.length || actual.sha256.toLowerCase() !== verificationHash(expected.data, expected.block, profile))
                 throw new Error(`Verification failed for block ${expected.block.id}`)
         }
         report(writes.length ? 'Flash verified. Power-cycle the ECU to start the firmware.' : 'Firmware already matches. Power-cycle the ECU to start it.', 1)
@@ -214,7 +222,7 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
     finally {
         try { await api.Close() }
         catch (error) {
-            if (!failure) report(`Firmware verified, but session cleanup failed: ${error.message}`, 1)
+            if (!failure) report(`Flash complete, but session cleanup failed: ${error.message}`, 1)
         }
     }
 }

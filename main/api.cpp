@@ -6,6 +6,7 @@
 #include "flash_stream.h"
 #include "esp_timer.h"
 #include "ECUService_E38.h"
+#include "ECUService_E39.h"
 #include "ECUService_E67.h"
 #include "ECUService_E78.h"
 #include "ECUService_E92.h"
@@ -250,6 +251,7 @@ struct Instance {
             ecu = std::move(loader);
         }
         else if (type == "E38") ecu = std::make_unique<ECUService_E38>(&transport, delay);
+        else if (type == "E39") ecu = std::make_unique<ECUService_E39>(&transport, delay);
         else if (type == "E67") ecu = std::make_unique<ECUService_E67>(&transport, delay);
         else if (type == "E78") ecu = std::make_unique<ECUService_E78>(&transport, delay);
         else if (type == "E92") ecu = std::make_unique<ECUService_E92>(&transport, delay);
@@ -623,9 +625,9 @@ esp_err_t handle(httpd_req_t *req) {
             auto length = a.u32("length");
             if (!length || length > 0x100000 || length % 8 || req->content_len != length)
                 bad("binary body must equal a complete aligned flash block, at most 1 MiB");
-            if (s.type != "E38" && s.type != "E67" && s.type != "E78" && s.type != "E92" && s.type != "GPEC2A")
+            if (s.type != "E38" && s.type != "E39" && s.type != "E67" && s.type != "E78" && s.type != "E92" && s.type != "GPEC2A")
                 bad("block streaming requires a supported ECU profile");
-            auto limit = (s.type == "E38" || s.type == "E67") ? 0x200000u : s.type == "E78" ? 0x300000u : 0x400000u;
+            auto limit = (s.type == "E38" || s.type == "E67") ? 0x200000u : (s.type == "E78" || s.type == "E39") ? 0x300000u : 0x400000u;
             if (uint64_t(address) + length > limit) bad("flash block outside ECU firmware address space");
             auto block = std::find_if(s.flashBlocks.begin(), s.flashBlocks.end(), [&](const auto &b) {
                 return b.id == blockId && b.address == address && b.length == length;

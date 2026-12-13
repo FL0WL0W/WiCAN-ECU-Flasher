@@ -32,6 +32,15 @@ module.exports = class ReleaseAssetPlugin {
         } }
     }
 
+    static fromFile(file, { assetName, define, maxSize, metadata }) {
+        const bytes = require('node:fs').readFileSync(file)
+        if (!bytes.length || bytes.length > maxSize) throw new Error(`Invalid kernel size for ${file}`)
+        return { bytes, assetName, define, metadata: {
+            ...metadata, version: 'Local build', size: bytes.length,
+            sha256: createHash('sha256').update(bytes).digest('hex')
+        } }
+    }
+
     constructor(kernels) {
         this.kernels = kernels
     }

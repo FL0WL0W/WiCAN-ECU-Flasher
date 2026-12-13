@@ -10,8 +10,8 @@ import WiCANAPI from './api.js'
 import { PROFILES, validateImage } from './profiles.js'
 import { flashFirmware, readFirmware } from './flash.js'
 
-const kernels = { E38: MPC561_KERNEL, E67: E67_KERNEL, E78: E78_KERNEL, E92: E92_KERNEL, GPEC2A: GPEC2A_KERNEL }
-const ecuTypes = Object.keys(kernels)
+const kernels = { E38: MPC561_KERNEL, E39: E39_KERNEL, E67: E67_KERNEL, E78: E78_KERNEL, E92: E92_KERNEL, GPEC2A: GPEC2A_KERNEL }
+const ecuTypes = Object.keys(kernels).filter(type => kernels[type])
 const el = id => document.getElementById(id)
 // Developer-console override, deliberately reset on every page load.
 window.forceWriteEntire = false
@@ -83,16 +83,21 @@ function update() {
         el('file-validation').textContent = profile.readOnly ? 'E38 firmware read only; flashing is not available.' : valid ? `${type} image ready · ${profile.imageSize / 0x100000} MiB full firmware` : `Select a full ${type} image${profile.recoveryOnly ? ' for BAM recovery.' : ' to flash, or read firmware from the ECU.'}`
         el('file-validation').classList.remove('error')
     } catch (error) { el('file-validation').textContent = error.message; el('file-validation').classList.add('error') }
-    disabled(recoveryFlash, busy || !valid || !backup || backup.type !== type);
+    const bamRecovery = Boolean(profile.bamRamSize && !profile.recoveryOnly)
+    recoveryFlash.hidden = recoveryRead.hidden = !bamRecovery
+    disabled(recoveryFlash, busy || !bamRecovery || !valid || !backup || backup.type !== type);
     disabled(downloadBackup, busy || !backup);
     el('recovery-add').disabled = busy; el('recovery-password').disabled = busy;
     el('recovery-backups').disabled = busy;
+    el('recovery-add-form').hidden = !bamRecovery
+    el('bootpin-recovery').hidden = !bamRecovery
     el('bam-booke-recovery').hidden = !profile.bookERecovery;
-    el('backup-panel').hidden = !profile.bamRamSize || profile.recoveryOnly;
+    el('backup-panel').hidden = !profile.shadow || profile.recoveryOnly;
+    el('backup-title').textContent = bamRecovery ? 'Recovery backups' : 'Shadow backups'
     el('direct-recovery-panel').hidden = !profile.recoveryOnly;
     const passwordSelected = Boolean(directPassword.value)
     directPassword.disabled = busy
-    disabled(recoveryRead, busy || !backup || backup.type !== type)
+    disabled(recoveryRead, busy || !bamRecovery || !backup || backup.type !== type)
     disabled(directRead, busy || !passwordSelected)
     disabled(directFlash, busy || !passwordSelected || !valid)
     flash.hidden = read.hidden = Boolean(profile.recoveryOnly);

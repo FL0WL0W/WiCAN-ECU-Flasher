@@ -38,7 +38,7 @@
         <div class="field"><label for="recovery-backups">Backup for selected ECU type</label><select id="recovery-backups"></select></div>
         <p id="backup-description"></p>
         <div class="password-row"><div><span class="hint">Shadow password</span><code id="shadow-password"></code></div><div class="firmware-actions"><span id="backup-control"></span><span id="recovery-read-control"></span><span id="recovery-flash-control"></span></div></div>
-        <p class="hint">Bootpin recovery: connect the ECU on a bench and power-cycle it with BOOTCFG set for BAM serial boot before flashing. The selected backup must belong to this ECU. Select a firmware image above.</p>
+        <p id="bootpin-recovery" class="hint">Bootpin recovery: connect the ECU on a bench and power-cycle it with BOOTCFG set for BAM serial boot before flashing. The selected backup must belong to this ECU. Select a firmware image above.</p>
         <p id="bam-booke-recovery" class="hint" hidden>Book E recovery loads the SBL and kernel at fixed 200 kbit/s, with 100 kbit/s fallback. The kernel then switches to 500 kbit/s.</p>
         <form id="recovery-add-form"><div class="field"><label for="recovery-password">Add shadow password</label><input id="recovery-password" placeholder="16 hexadecimal digits" autocomplete="off" spellcheck="false" required></div><button id="recovery-add" class="settings-button secondary" type="submit">Add recovery backup</button><p id="recovery-error" class="hint error" role="status"></p></form>
         <p class="hint">Backups are saved in this browser. Download a copy to keep with your ECU. A password entry does not include shadow block data.</p>

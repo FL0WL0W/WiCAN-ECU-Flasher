@@ -80,6 +80,15 @@ An incomplete or failed read does not download a partial file. Known ECC holes
 are returned as `FF` by the kernel. Reading does not erase or program flash.
 Power-cycle the ECU afterwards to restart its firmware.
 
+## E39 kernel
+
+E39 uses the stock bootloader to load the MPC5566 E39 kernel and supports
+reading or flashing a full 3 MiB image. WiCAN saves the shadow block before
+flashing. E39 block hashes report the ECC gap as FF. The browser compares and
+writes the original image bytes, then masks the gap when verifying the block map.
+
+Webpack downloads `Kernel-E39.bin` from the latest KernelMPC5566 release.
+
 ## E67 kernel
 
 Select **E67** to read or flash a 2 MiB image. The build includes the released
@@ -215,8 +224,8 @@ CMake FetchContent pins ECUService and downloads it into
 `build/_deps/ecuservice-src` with the default build directory.
 
 Requires ESP-IDF **5.5.x** (validated with 5.5.2), CMake **3.30+**, Python 3,
-Ninja, Git, and **Node.js 22+ / npm**. Builds need internet access to resolve
-the latest kernel releases. ECUService and
+Ninja, Git, and **Node.js 22+ / npm**. The web build downloads the latest kernel releases for kernels without local
+path overrides. ECUService and
 EmbeddedIOServices are fetched from GitHub using CMake FetchContent at pinned
 commits; no sibling project is required.
 
@@ -228,6 +237,18 @@ idf.py build
 # Optional: change WiFi and GPIO settings under "WiCAN ECU Flasher"
 idf.py menuconfig
 ```
+
+Set a kernel's environment variable to an absolute path to use a local binary.
+With all six set, webpack makes no GitHub release requests.
+
+| Environment variable | Binary |
+| --- | --- |
+| `E38_KERNEL_PATH` | `Kernel-E38.bin` |
+| `E39_KERNEL_PATH` | `Kernel-E39.bin` |
+| `E67_KERNEL_PATH` | `Kernel-E67.bin` |
+| `E78_KERNEL_PATH` | `Kernel-E78.bin` |
+| `E92_KERNEL_PATH` | `Kernel-E92.bin` |
+| `GPEC2A_KERNEL_PATH` | `Kernel-GPEC2A.bin` |
 
 Outputs are `build/WiCAN-ECU-Flasher.bin` and `build/storage.bin` (MMROFS).
 The default build runs webpack, checks the latest release asset sizes/digests,
@@ -636,8 +657,9 @@ The workflow is:
    eight-byte serial boot password, display it, and persist both password and
    full shadow data in browser storage. Backup persistence failure stops the
    workflow before requesting the block map or erasing any flash.
-5. Request the flash block map, compare the complete image's hashes using the
-   kernel-specific ECC masks, and skip matching blocks.
+5. Request the flash block map, hash the uploaded image’s original bytes, and
+   skip matching blocks. Apply the kernel-specific ECC masks when verifying the
+   programmed image.
 6. Send each complete changed block in **one raw binary HTTP request**. WiCAN
    queues its erase and starts RequestDownload as soon as erase admission is
    acknowledged, while erase is still running. It then sends aligned LZ4 chunks
