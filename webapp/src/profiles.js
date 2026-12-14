@@ -23,7 +23,7 @@ export const PROFILES = Object.freeze({
     E39: Object.freeze({ ...mpc5566, type: 'E39', label: 'E39/E39A', bamRamSize: 0x20000, bamBaudRate: 400000, kernelAddress: 0x40008000, kernelMaxSize: 0x10000, eccHoles: [[0x0400, 0x40]] }),
     E78: Object.freeze({ ...mpc5566, type: 'E78', bamRamSize: 0x20000, bamBaudRate: 200000 }),
     E92: Object.freeze({ ...mpc5674f, type: 'E92', label: 'E92/E92A' }),
-    GPEC2A: Object.freeze({ ...mpc5674f, type: 'GPEC2A', recoveryOnly: true, shadow: undefined, kernelMaxSize: 0x10000 })
+    GPEC2A: Object.freeze({ ...mpc5674f, type: 'GPEC2A', recoveryOnly: true, shadow: undefined, kernelMaxSize: 0x10000, eccHoles: [] })
 })
 export function validateImage(type, bytes) {
     const profile = PROFILES[type]
