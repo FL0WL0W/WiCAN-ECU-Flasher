@@ -14,6 +14,7 @@ function device(type, failure) {
         ready: Promise.resolve(),
         Close: async () => { events.push('close'); if (failure === 'close') throw new Error('close failed') },
         ecu: {
+            ProbeKernel: async () => ({ running: false }),
             UnlockECU: async () => { events.push('unlock') },
             SuppressBroadcastMessages: async () => { events.push('suppress') },
             EnableProgrammingMode: async () => { events.push('program') },
@@ -138,7 +139,7 @@ test('GPEC2A BAM upload failure does not fall back to another rate', async () =>
         kernelMetadata: { ...kernelMetadata, initializesRamEcc: true }, fetchImpl,
         apiFactory: ({ baudRate }) => {
             rates.push(baudRate)
-            return { LoadBookEKernel: async () => { throw failure }, Close: async () => {} }
+            return { ecu: { ProbeKernel: async () => ({ running: false }) }, LoadBookEKernel: async () => { throw failure }, Close: async () => {} }
         } }), /BAM upload failed/)
     assert.deepEqual(rates, [200000])
 })

@@ -17,6 +17,10 @@ export function kernelWriteChunks(image, address) {
     return offsets.map(offset => ({ address: address + offset, data: image.subarray(offset, offset + size) }))
 }
 export async function loadKernel(api, profile, kernel, report, wait = sleep) {
+    if ((await api.ecu.ProbeKernel()).running) {
+        report('Programming kernel already running', 0.12)
+        return
+    }
     if (profile.bamBookE) {
         report(`Loading ${profile.type} recovery kernel at ${profile.bamBaudRate / 1000} kbit/s`, 0.04)
         await api.LoadBookEKernel(kernel)

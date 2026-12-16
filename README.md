@@ -269,6 +269,20 @@ The access point defaults to **WiCAN-ECU-Flasher**, password **wican-flasher**,
 HTTP **http://192.168.80.1**. The default AP password is **wican-flasher**.
 Existing NVS access-point credentials are retained during migration.
 
+### Checking for a running programming kernel
+
+Before a stock or BAM kernel upload, the browser calls
+`POST /api/instances/<id>/ecu/ProbeKernel` with an empty JSON object.
+WiCAN sends the read-only UDS request `22 F1 A0` at 500 kbit/s. It reports
+`running: true` and keeps the session at that rate only after receiving
+the exact response `62 F1 A0 4D 50 4B 01`. A missing or different
+response leaves the upload path available at the session's original
+rate. Older kernels without this DID will need to be loaded as before.
+
+WiCAN uses `UDS::ProbeKernel()` from ECUService. For a local build before
+that library update is published, configure with
+`-DFETCHCONTENT_SOURCE_DIR_ECUSERVICE=/path/to/ECUService`.
+
 ## Wi-Fi settings and files
 
 Open **Device settings** in the browser to configure access-point, station-only,

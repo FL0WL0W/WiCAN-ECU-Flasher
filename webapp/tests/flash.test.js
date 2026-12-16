@@ -46,6 +46,7 @@ function device(type, { programmingTimeout = true, failWrite = false, corruptSha
             return { bytes: data.length, transfers, durationMs: 10, compressed: true }
         },
         ecu: {
+            ProbeKernel: async () => ({ running: false }),
             UnlockECU: async () => { events.push('unlock') },
             SuppressBroadcastMessages: async ({ suppress }) => { assert.equal(suppress, true); events.push('suppress') },
             EnableProgrammingMode: async () => { assert.ok(events.includes('suppress')); events.push('program'); if (programmingTimeout) throw new APIError('timeout', { errorCode: 2, httpStatus: 504 }) },
@@ -299,6 +300,7 @@ for (const [type, baud] of [['E39', 400000], ['E78', 200000]]) test(`${type} ret
             if (!failure) return d.api
             return {
                 ready: Promise.resolve(),
+                ecu: { ProbeKernel: async () => ({ running: false }) },
                 LoadBookEKernel: async () => {
                     throw Object.assign(new Error('No echo'), { httpStatus: 502, ...failure })
                 },
@@ -324,6 +326,7 @@ test('E92 GUI opens a new 100 kbit/s session after a failed 200 kbit/s BAM uploa
             }
             return {
                 ready: Promise.resolve(),
+                ecu: { ProbeKernel: async () => ({ running: false }) },
                 LoadBookEKernel: async () => { throw Object.assign(new Error('No BAM echo'), { httpStatus: 502, stage: 'BAM SBL upload' }) },
                 Close: async () => { closedFirst = true }
             }
@@ -337,4 +340,14 @@ test('mismatched or invalid recovery password never opens an ECU session', async
             kernelMetadata: metadata, fetchImpl: kernelFetch, recoveryBackup,
             apiFactory: () => { assert.fail('must reject before opening') } }))
     }
+})
+
+
+test('a detected kernel skips both stock and BAM uploads', async () => {
+    const reports = []
+    const api = { ecu: { ProbeKernel: async () => ({ running: true }) } }
+    const report = message => reports.push(message)
+    await loadKernel(api, { type: 'E78' }, new Uint8Array(), report)
+    await loadKernel(api, { type: 'GPEC2A', bam: true, bamBookE: true }, new Uint8Array(), report)
+    assert.deepEqual(reports, ['Programming kernel already running', 'Programming kernel already running'])
 })

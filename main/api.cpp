@@ -363,6 +363,25 @@ const char *udsName(UDSStatus code) {
 }
 ECUServiceErrorCode callECU(Instance &s, const std::string &method, const Args &a, cJSON *out, std::vector<uint8_t> *rawMemory = nullptr) {
     auto &ecu = *s.ecu;
+    if (method == "ProbeKernel") {
+        constexpr uint32_t kernelBaud = 500000;
+        bus.select(kernelBaud);
+        const bool running = s.uds.ProbeKernel();
+        s.transport.reset();
+        if (running) {
+            s.baud = kernelBaud;
+            if (s.bam) s.bamKernelReady = true;
+        } else {
+            // A failed send can leave a frame pending at the existing bitrate.
+            if (s.baud == kernelBaud && !s.transport.failure.empty()) bus.stop();
+            bus.select(s.baud);
+        }
+        s.transport.failure.clear();
+        s.transport.clearDiagnostics();
+        s.transport.clearFrames();
+        cJSON_AddBoolToObject(out, "running", running);
+        return ECU_SERVICE_ERROR_NONE;
+    }
     if (method == "Connect") return ecu.Connect();
     if (method == "Disconnect") return ecu.Disconnect();
     if (method == "SuppressBroadcastMessages") return ecu.SuppressBroadcastMessages(a.boolean("suppress", false, true));

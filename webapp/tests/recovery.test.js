@@ -27,6 +27,7 @@ for (const type of ['E78', 'E92']) test(`${type}: BAM streams the kernel directl
     assert.deepEqual(payload.subarray(kernel.length), new Uint8Array(7))
     let offset = 0, executed = false
     const api = { ecu: {
+        ProbeKernel: async () => ({ running: false }),
         UnlockECU: async () => {}, SuppressBroadcastMessages: async () => {}, EnableProgrammingMode: async () => {},
         WriteMemory: async ({ address, data }) => {
             assert.equal(address, profile.kernelAddress + offset)

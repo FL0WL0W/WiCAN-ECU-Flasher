@@ -157,6 +157,37 @@ int main() {
     auto installs=fake::installs;
     call(first,"uds/TesterPresent"); assert(fake::installs==installs);
     call(second,"uds/TesterPresent"); assert(fake::rate==250000);
+    {
+        auto probe = [&](bool kernelSignature) {
+            fake::onTransmit = [kernelSignature](const twai_message_t &message) {
+                assert(fake::rate == 500000 && !message.ss && message.identifier == 0x7e0);
+                assert(message.data_length_code == 4 && message.data[1] == 0x22 &&
+                       message.data[2] == 0xf1 && message.data[3] == 0xa0);
+                fake::enqueue({7, 0x62, 0xf1, 0xa0, 'M', 'P', 'K', uint8_t(kernelSignature ? 1 : 2)});
+            };
+            const auto result = call(second, "ecu/ProbeKernel");
+            assert(result.status == "200 OK");
+            assert(cJSON_IsTrue(cJSON_GetObjectItem(response(result).get(), "running")) == kernelSignature);
+            assert(fake::rate == (kernelSignature ? 500000 : 250000));
+        };
+        probe(false);
+        probe(true);
+        const auto installsBeforeTimeout = fake::installs;
+        fake::suppressTxCompletion = true;
+        fake::onTransmit = [](const twai_message_t &) {};
+        const auto missed = call(second, "ecu/ProbeKernel");
+        assert(missed.status == "200 OK");
+        assert(cJSON_IsFalse(cJSON_GetObjectItem(response(missed).get(), "running")));
+        assert(fake::installs == installsBeforeTimeout + 1 && fake::rate == 500000);
+        fake::suppressTxCompletion = false;
+        fake::pendingTx = 0;
+        fake::onTransmit = [](const twai_message_t &message) {
+            assert(fake::rate == 500000 && !message.ss);
+            fake::enqueue({2, 0x7e, 0});
+        };
+        assert(call(second, "uds/TesterPresent").status == "200 OK");
+        fake::onTransmit = {};
+    }
     fake::negative=true;
     assert(call(first,"uds/TesterPresent").status=="422 Unprocessable Entity");
     auto rejected=call(first,"ecu/EnableProgrammingMode");

@@ -1,7 +1,7 @@
 export const ECU_METHODS = [
     'Connect', 'Disconnect', 'SuppressBroadcastMessages', 'QueryInformation',
     'IncreaseCommunicationSpeed', 'DecreaseCommunicationSpeed', 'UnlockECU',
-    'EnableProgrammingMode', 'ReadMemory', 'WriteMemory', 'ExecuteMemory', 'ResetECU'
+    'ProbeKernel', 'EnableProgrammingMode', 'ReadMemory', 'WriteMemory', 'ExecuteMemory', 'ResetECU'
 ]
 export const UDS_METHODS = [
     'Request', 'DiagnosticSessionControl', 'ECUReset', 'ClearDiagnosticInformation',
