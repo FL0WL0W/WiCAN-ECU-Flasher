@@ -320,11 +320,15 @@ esp_err_t replyPayload(httpd_req_t *req,cJSON *metadata,const char *status,const
     if(!length || text.get()[length-1]!='}')throw std::runtime_error("invalid response metadata");
     httpd_resp_set_status(req,status);httpd_resp_set_type(req,"application/json");
     httpd_resp_set_hdr(req,"Cache-Control","no-store");
-    if(httpd_resp_send_chunk(req,text.get(),length-1)!=ESP_OK)return ESP_FAIL;
+    char buffer[512];
+    for (size_t offset = 0; offset < length - 1;) {
+        const size_t count = std::min(sizeof(buffer), length - 1 - offset);
+        if (httpd_resp_send_chunk(req, text.get() + offset, count) != ESP_OK) return ESP_FAIL;
+        offset += count;
+    }
     const char *field=length>2?",\"payload\":\"":"\"payload\":\"";
     if(httpd_resp_send_chunk(req,field,strlen(field))!=ESP_OK)return ESP_FAIL;
     static const char digits[]="0123456789abcdef";
-    char buffer[512];
     for(size_t offset=0;offset<payload.size();) {
         size_t count=std::min(sizeof(buffer)/2,payload.size()-offset);
         for(size_t i=0;i<count;++i) {auto byte=payload[offset+i];buffer[i*2]=digits[byte>>4];buffer[i*2+1]=digits[byte&15];}

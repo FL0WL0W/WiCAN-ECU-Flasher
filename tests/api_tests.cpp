@@ -93,6 +93,24 @@ int main() {
         assert(!cJSON_HasObjectItem(metadata.get(),"payload"));
         assert(req.largestChunk<=512);
     }
+    {
+        auto metadata = object();
+        auto *blocks = cJSON_AddArrayToObject(metadata.get(), "blocks");
+        for (unsigned id = 0; id < 28; ++id) {
+            auto block = object();
+            cJSON_AddNumberToObject(block.get(), "id", id);
+            cJSON_AddNumberToObject(block.get(), "address", id * 0x10000);
+            cJSON_AddNumberToObject(block.get(), "length", 0x10000);
+            cJSON_AddStringToObject(block.get(), "sha256", std::string(64, 'f').c_str());
+            cJSON_AddItemToArray(blocks, block.release());
+        }
+        httpd_req_t req{"/test", HTTP_GET, 0};
+        assert(replyPayload(&req, metadata.get(), "200 OK", {1, 0xff, 0}) == ESP_OK);
+        assert(req.output.size() > 3000 && req.largestChunk <= 512);
+        auto parsed = response(req);
+        assert(cJSON_GetArraySize(cJSON_GetObjectItem(parsed.get(), "blocks")) == 28);
+        assert(std::string(cJSON_GetObjectItem(parsed.get(), "payload")->valuestring) == "01ff00");
+    }
     { auto metadata=object();httpd_req_t req{"/test",HTTP_GET,0};
       assert(replyPayload(&req,metadata.get(),"200 OK",{})==ESP_OK && req.output=="{\"payload\":\"\"}"); }
 
