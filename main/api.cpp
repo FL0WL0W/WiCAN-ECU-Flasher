@@ -392,7 +392,12 @@ ECUServiceErrorCode callECU(Instance &s, const std::string &method, const Args &
     if (method == "IncreaseCommunicationSpeed") return ecu.IncreaseCommunicationSpeed();
     if (method == "DecreaseCommunicationSpeed") return ecu.DecreaseCommunicationSpeed();
     if (method == "UnlockECU") return ecu.UnlockECU();
-    if (method == "EnableProgrammingMode") return ecu.EnableProgrammingMode();
+    if (method == "EnableProgrammingMode") {
+        bool kernelReady = false;
+        const auto code = ecu.EnableProgrammingMode(kernelReady);
+        cJSON_AddBoolToObject(out, "kernelReady", kernelReady);
+        return code;
+    }
     if (method == "ExecuteMemory") {
         if (s.bam && !s.bamKernelReady) return ECU_SERVICE_ERROR_BAD_RESPONSE;
         return ecu.ExecuteMemory(a.u32("address"));

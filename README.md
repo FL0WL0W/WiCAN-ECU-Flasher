@@ -279,6 +279,12 @@ the exact response `62 F1 A0 4D 50 4B 01`. A missing or different
 response leaves the upload path available at the session's original
 rate. Older kernels without this DID will need to be loaded as before.
 
+A resident bootloader may start its kernel directly after programming
+session request `10 02`. WiCAN recognizes the kernel's one-byte `99`
+announcement during `EnableProgrammingMode` and skips the RAM upload.
+The browser also probes again after the transition to catch a kernel
+whose announcement arrived outside that request.
+
 WiCAN uses `UDS::ProbeKernel()` from ECUService. For a local build before
 that library update is published, configure with
 `-DFETCHCONTENT_SOURCE_DIR_ECUSERVICE=/path/to/ECUService`.

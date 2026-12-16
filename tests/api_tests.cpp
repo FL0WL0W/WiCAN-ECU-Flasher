@@ -206,6 +206,16 @@ int main() {
         assert(call(second, "uds/TesterPresent").status == "200 OK");
         fake::onTransmit = {};
     }
+    {
+        fake::onTransmit = [](const twai_message_t &message) {
+            assert(message.data[0] == 2 && message.data[1] == 0x10 && message.data[2] == 2);
+            fake::enqueue({1, 0x99});
+        };
+        const auto result = call(first, "ecu/EnableProgrammingMode");
+        assert(result.status == "200 OK");
+        assert(cJSON_IsTrue(cJSON_GetObjectItem(response(result).get(), "kernelReady")));
+        fake::onTransmit = {};
+    }
     fake::negative=true;
     assert(call(first,"uds/TesterPresent").status=="422 Unprocessable Entity");
     auto rejected=call(first,"ecu/EnableProgrammingMode");

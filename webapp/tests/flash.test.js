@@ -351,3 +351,21 @@ test('a detected kernel skips both stock and BAM uploads', async () => {
     await loadKernel(api, { type: 'GPEC2A', bam: true, bamBookE: true }, new Uint8Array(), report)
     assert.deepEqual(reports, ['Programming kernel already running', 'Programming kernel already running'])
 })
+
+test('resident kernel ready after programming mode skips upload and execution', async () => {
+    const d = device('E78')
+    d.api.ecu.EnableProgrammingMode = async () => ({ kernelReady: true })
+    d.api.ecu.WriteMemory = async () => assert.fail('must not upload')
+    await loadKernel(d.api, d.profile, kernel, () => {})
+    assert.ok(!d.events.includes('execute'))
+})
+
+test('probe after a programming-mode timeout detects a missed ready frame', async () => {
+    const d = device('E78', { programmingTimeout: true })
+    let probes = 0
+    d.api.ecu.ProbeKernel = async () => ({ running: ++probes > 1 })
+    d.api.ecu.WriteMemory = async () => assert.fail('must not upload')
+    await loadKernel(d.api, d.profile, kernel, () => {}, async () => {})
+    assert.equal(probes, 2)
+    assert.ok(!d.events.includes('execute'))
+})

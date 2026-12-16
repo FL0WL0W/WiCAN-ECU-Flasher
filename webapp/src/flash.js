@@ -39,17 +39,30 @@ export async function loadKernel(api, profile, kernel, report, wait = sleep) {
         // Some firmware resets into its bootloader without transmitting the 0x50
         // response. This bench-tested timeout is provisional until a RAM write ACKs.
         report('Entering programming mode', 0.03)
-        try { await api.ecu.EnableProgrammingMode() }
-        catch (error) {
+        try {
+            if ((await api.ecu.EnableProgrammingMode())?.kernelReady) {
+                report('Resident programming kernel ready', 0.12)
+                return
+            }
+        } catch (error) {
             if (error instanceof APIError && error.requestService === 0x10 && error.negativeResponseCode === 0x22) {
-                // Continue for every ECU profile; subsequent RAM writes and the
-                // kernel's 0x99 response still have to succeed.
                 report('Continuing kernel load after programming-session NRC 0x22', 0.03)
-            } else {
-                if (!isTimeout(error)) throw error
+            } else if (isTimeout(error)) {
                 report('Waiting for bootloader after ECU reset', 0.03)
                 await wait(1000)
+            } else {
+                // A resident kernel may reject the stock A5 command if its ready frame was missed.
+                if (error instanceof APIError && (error.requestService === 0xA5 || error.transportError) &&
+                    (await api.ecu.ProbeKernel()).running) {
+                    report('Resident programming kernel ready', 0.12)
+                    return
+                }
+                throw error
             }
+        }
+        if ((await api.ecu.ProbeKernel()).running) {
+            report('Resident programming kernel ready', 0.12)
+            return
         }
     }
     // BAM starts its handshake inside the first WriteMemory call, after the
