@@ -641,20 +641,21 @@ esp_err_t handle(httpd_req_t *req) {
     auto rest = uri.substr(slash + 1); slash = rest.find('/');
     if (slash == std::string::npos) throw APIError("404 Not Found", "expected ecu/Function or uds/Function");
     auto family = rest.substr(0, slash), method = rest.substr(slash + 1);
-    if (family != "ecu" && family != "uds" && !(family == "flash" && method == "block") && !(family == "sbl" && method == "LoadKernel")) throw APIError("404 Not Found", "unknown service family");
+    if (family != "ecu" && family != "uds" && !(family == "flash" && method == "block") && !(family == "sbl" && method == "LoadKernel") && !(family == "kernel" && method == "Load")) throw APIError("404 Not Found", "unknown service family");
     auto &s = **it;
     bus.select(s.baud);
     bus.clear();
     s.transport.clearFrames();
     if (s.bam) s.bam->ClearFailure();
     s.transport.reset(); s.transport.failure.clear(); s.transport.clearDiagnostics();
-    // Stock RAM loaders can require conservative pacing even when advertising
-    // STmin=0. Kernel UDS flash streaming retains the queued, zero-gap path.
+    // Generic ECU calls retain their conservative pacing. Dedicated kernel
+    // upload and UDS flash streaming use the peer's negotiated STmin.
     s.transport.minimumSeparationUs = family == "ecu" ? 1000 : 0;
     auto out = object(); cJSON_AddStringToObject(out.get(), "instanceId", s.id.c_str());
     const char *status;
     std::vector<uint8_t> responsePayload;
     bool hasPayload=false,hasRawMemory=false;
+    bool closeAfterReply = false;
     const bool wantBinary=binaryResponseRequested(req);
     try {
         if (family == "sbl") {
@@ -703,6 +704,43 @@ esp_err_t handle(httpd_req_t *req) {
             cJSON_AddNumberToObject(out.get(), "cadenceUs", 0);
             cJSON_AddNumberToObject(out.get(), "maxGapUs", stats.maxGapUs);
             status = ready ? "200 OK" : "502 Bad Gateway";
+        } else if (family == "kernel") {
+            if (s.bam || !binary) bad("Load requires a stock programming session and a binary kernel");
+            const auto address = a.u32("address");
+            const auto length = a.u32("length");
+            const bool mpc561 = s.type == "E38" || s.type == "E67";
+            const uint32_t entry = mpc561 ? 0x00240000 : s.type == "E39" ? 0x40008000 :
+                s.type == "E78" ? 0x40014000 : s.type == "E92" ? 0x40010000 : 0;
+            const uint32_t capacity = s.type == "E39" ? 0x10000 : s.type == "E78" ? 0xC000 : 0x20000;
+            if (!entry || address != entry || !length || length > capacity || req->content_len != length)
+                bad("stock kernel address or size does not match the ECU profile");
+
+            constexpr size_t chunkSize = 2048 - 6;
+            std::vector<uint8_t> buffer(std::min(size_t(length), chunkSize));
+            size_t remaining = length;
+            auto code = ECU_SERVICE_ERROR_NONE;
+            const auto started = esp_timer_get_time();
+            const char *stage = "kernel upload";
+            while (remaining && code == ECU_SERVICE_ERROR_NONE && s.transport.failure.empty()) {
+                const size_t count = (remaining - 1) % chunkSize + 1;
+                const size_t offset = remaining - count;
+                readBinary(req, buffer.data(), count);
+                code = s.ecu->WriteMemory(address + offset, buffer.data(), count);
+                if (code == ECU_SERVICE_ERROR_NONE && s.transport.failure.empty())
+                    remaining = offset;
+            }
+            if (code == ECU_SERVICE_ERROR_NONE && s.transport.failure.empty()) {
+                stage = "start kernel";
+                code = s.ecu->ExecuteMemory(address);
+            }
+            const bool ready = code == ECU_SERVICE_ERROR_NONE && s.transport.failure.empty();
+            cJSON_AddBoolToObject(out.get(), "ok", ready);
+            cJSON_AddNumberToObject(out.get(), "errorCode", code);
+            cJSON_AddNumberToObject(out.get(), "bytes", length - remaining);
+            cJSON_AddNumberToObject(out.get(), "durationMs", (esp_timer_get_time() - started) / 1000.0);
+            cJSON_AddStringToObject(out.get(), "stage", ready ? "kernel ready" : stage);
+            status = ecuStatus(code);
+            closeAfterReply = !ready;
         } else if (family == "flash") {
             if (!binary) throw APIError("415 Unsupported Media Type", "flash block requires application/octet-stream");
             auto blockId = a.u8("blockId");
@@ -798,6 +836,11 @@ esp_err_t handle(httpd_req_t *req) {
         cJSON_AddStringToObject(out.get(), "error", failure.c_str());
         cJSON_ReplaceItemInObjectCaseSensitive(out.get(), "ok", cJSON_CreateBool(false));
         status = "502 Bad Gateway";
+    }
+    if (closeAfterReply) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+        reply(req, out.get(), status);
+        return ESP_FAIL;
     }
     if(wantBinary && !strcmp(status,"200 OK") &&
        (hasRawMemory || (hasPayload && !cJSON_HasObjectItem(out.get(),"blocks") && !cJSON_HasObjectItem(out.get(),"value"))))

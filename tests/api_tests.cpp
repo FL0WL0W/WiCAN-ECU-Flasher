@@ -311,6 +311,71 @@ int main() {
     assert(binaryRequestTest(binaryPrefix+"/flash/block?blockId=0&address=0&length=16", std::string(16,'x')).status=="409 Conflict");
     assert(binaryRequestTest(binaryPrefix+"/flash/block?blockId=0&address=0&length=16", "x").status=="400 Bad Request");
     assert(fake::tx.size()==sent); // Validation must precede any erase or transmission.
+    // Stream three stock-loader chunks in one HTTP request. The request body
+    // is ordered tail first, and each CAN write must be acknowledged before
+    // starting the next. STmin=0 permits a queued consecutive-frame burst.
+    {
+        constexpr size_t chunkSize = 2042;
+        constexpr uint32_t address = 0x40014000;
+        const std::string body = std::string(17, 'T') + std::string(chunkSize, 'B') + std::string(chunkSize, 'A');
+        const auto path = binaryPrefix + "/kernel/Load?address=0x40014000&length=" + std::to_string(body.size());
+        std::vector<std::vector<uint8_t>> writes;
+        std::vector<uint8_t> message;
+        std::vector<size_t> downloads;
+        size_t expected = 0;
+        bool executed = false;
+        bool rejectWrite = false;
+        fake::onTransmit = [&](const twai_message_t &m) {
+            const auto kind = m.data[0] >> 4;
+            if (kind == 0 && m.data[1] == 0x34) {
+                downloads.push_back((size_t(m.data[3]) << 16) | (size_t(m.data[4]) << 8) | m.data[5]);
+                fake::enqueue({1, 0x74});
+            } else if (kind == 1) {
+                expected = ((m.data[0] & 15) << 8) | m.data[1];
+                message.assign(m.data + 2, m.data + 8);
+                fake::enqueue({0x30, 0, 0});
+            } else if (kind == 2) {
+                message.insert(message.end(), m.data + 1, m.data + m.data_length_code);
+                if (message.size() == expected) {
+                    writes.push_back(message);
+                    if (rejectWrite) fake::enqueue({3, 0x7f, 0x36, 0x22});
+                    else fake::enqueue({1, 0x76});
+                }
+            } else {
+                assert(kind == 0 && m.data[1] == 0x36 && m.data[2] == 0x80);
+                executed = true;
+                fake::enqueue({1, 0x99});
+            }
+        };
+        fake::queuedTx = true;
+        fake::idleWaits = 0;
+        const auto loaded = binaryRequestTest(path, body);
+        assert(loaded.status == "200 OK" && executed);
+        assert(cJSON_GetObjectItem(response(loaded).get(), "bytes")->valueint == int(body.size()));
+        assert(downloads == std::vector<size_t>({23, 2048, 2048}));
+        assert(writes.size() == 3 && fake::idleWaits == 10);
+        for (size_t i = 0; i < writes.size(); ++i) {
+            const auto &write = writes[i];
+            const uint32_t writtenAddress = (uint32_t(write[2]) << 24) | (uint32_t(write[3]) << 16) |
+                (uint32_t(write[4]) << 8) | write[5];
+            assert(write[0] == 0x36 && write[1] == 0);
+            assert(writtenAddress == address + (2 - i) * chunkSize);
+            assert(write.size() == (i == 0 ? 23 : 2048));
+            assert(std::all_of(write.begin() + 6, write.end(), [&](uint8_t b) {
+                return b == (i == 0 ? 'T' : i == 1 ? 'B' : 'A');
+            }));
+        }
+        fake::queuedTx = false;
+        rejectWrite = true;
+        writes.clear(); downloads.clear(); executed = false;
+        const auto rejected = binaryRequestTest(path, body);
+        assert(rejected.status == "422 Unprocessable Entity" && writes.size() == 1 && !executed);
+        fake::onTransmit = {};
+        const auto beforeInvalid = fake::tx.size();
+        assert(binaryRequestTest(binaryPrefix + "/kernel/Load?address=0&length=1", "x").status == "400 Bad Request");
+        assert(fake::tx.size() == beforeInvalid);
+    }
+
     auto streamingSession=std::find_if(instances.begin(),instances.end(),[&](const auto &s){return s->id==transferId;});
     UDSFlashBlock testBlock{}; testBlock.id=0; testBlock.address=0; testBlock.length=8;
     (*streamingSession)->flashBlocks.push_back(testBlock);

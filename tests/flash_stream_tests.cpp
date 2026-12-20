@@ -17,7 +17,7 @@ public:
     unsigned accepted = 0, busy = 0;
     uint8_t sequence = 1, previous = 0;
     bool previousValid = false;
-    size_t offset = 0;
+    size_t offset = 0, maximumTransferMessage = 0;
     std::vector<uint8_t> flash;
     std::deque<Write> writes;
     explicit MockKernel(size_t size) : flash(size, 0) {}
@@ -45,6 +45,7 @@ public:
             reply({0x74,0x20,0x0f,0xff});
         } else if (p[0] == 0x36) {
             assert(length >= 3);
+            maximumTransferMessage = std::max(maximumTransferMessage, length);
             if (previousValid && p[1] == previous) { reply({0x76,previous}); return; }
             assert(p[1] == sequence);
             if (writes.size() == 2) { ++busy; reply({0x7f,0x36,0x21}); return; }
@@ -87,6 +88,29 @@ int main() {
         assert(result.compressed && result.eraseCompleted && result.retries > 0);
         assert(largestRead <= 4000 && readOffset == size && kernel.callbacks() == 0);
         assert(result.transfers == kernel.accepted); // No duplicate write after lost ACK.
+    }
+    {
+        const size_t size = 16384;
+        MockKernel kernel(size);
+        UDS uds(&kernel, [&](uint32_t ms) { kernel.pump(ms); }, 3, 10);
+        std::vector<uint8_t> binary(size);
+        uint32_t random = 123456789;
+        for (auto &byte : binary) {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            byte = static_cast<uint8_t>(random);
+        }
+        size_t offset = 0;
+        auto result = flashStream(uds, kernel, {7,0x20000,uint32_t(size),440},
+            [&](uint8_t *buffer, size_t count) {
+                std::copy_n(binary.data() + offset, count, buffer);
+                offset += count;
+            }, [&](uint32_t ms) { kernel.pump(ms); }, [&] { return kernel.time; }, [] {});
+        assert(result.response.Ok() && result.compressed && result.bytes == size);
+        assert(kernel.flash == binary && kernel.exited);
+        assert(kernel.maximumTransferMessage <= 440);
+        assert(kernel.maximumTransferMessage > 400);
     }
     {
         MockKernel kernel(16000); kernel.failedErase = true;

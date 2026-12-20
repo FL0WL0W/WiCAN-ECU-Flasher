@@ -478,6 +478,7 @@ with numeric metadata in the query string. Routes are case-sensitive:
 - `GET /api/instances` (oldest first, includes baud/TX/RX IDs and active bus rate)
 - `POST /api/instances/{instanceId}/ecu/{FunctionName}`
 - `POST /api/instances/{instanceId}/uds/{FunctionName}`
+- `POST /api/instances/{instanceId}/kernel/Load?address=...&length=...` (binary stock kernel stream)
 - `POST /api/instances/{instanceId}/flash/block?blockId=...&address=...&length=...` (binary complete-block stream)
 
 Numbers may be JSON integers or decimal/`"0x..."` strings. Use strings for
@@ -491,9 +492,12 @@ decoded data; optional IECUService `WriteMemory.length` must match the data.
 The JSON body limit is **12288 bytes**; a byte buffer or IECUService memory chunk
 is at most **4000 decoded bytes**. Binary `ecu/WriteMemory?address=...` and
 `uds/TransferData?blockSequenceCounter=...` accept up to **4000 raw bytes**.
-The complete-block streaming endpoint accepts a raw block up to **1 MiB**
-and feeds it through a bounded 4000-byte working buffer. ISO-TP messages are limited to 4095 bytes.
-Split larger memory images into calls. UDS `RequestDownload`/`RequestUpload`
+The stock kernel stream accepts a complete kernel up to its ECU profile's RAM
+capacity. The request body contains the kernel's 2042-byte chunks in descending
+address order (any short tail first), and WiCAN uploads and starts it with a
+2042-byte working buffer. The complete-block streaming endpoint accepts a raw
+block up to **1 MiB** and uses a bounded 4000-byte working buffer. ISO-TP messages
+are limited to 4095 bytes. Split other larger memory images into calls. UDS `RequestDownload`/`RequestUpload`
 negotiates the transfer; respect `MaximumBlockLength`, increment the sequence
 counter modulo 256, and finish with `RequestTransferExit`. UDS compression,
 transfer direction, and maximum block length persist on the session. Requests
@@ -674,10 +678,11 @@ The workflow is:
    provisionally: every following RAM write must acknowledge success.
    For every ECU profile, programming-session service `0x10` returning NRC
    `0x22` also permits continuing to RAM loading. Other rejections still stop.
-3. Load the kernel using **ECU `WriteMemory`**, in tail-first, descending
-   2042-byte chunks, with a conservative 1 ms minimum CAN frame separation
-   for the stock RAM loader. Start it using **ECU `ExecuteMemory`**. No UDS calls are
-   made before the kernel's `0x99` ready response confirms successful execution.
+3. Upload the kernel in **one binary HTTP request** using `kernel/Load`.
+   WiCAN sends the stock RAM writes in tail-first, descending 2042-byte chunks,
+   honoring the ECU's ISO-TP flow control and using the hardware TX queue at
+   zero STmin. It then executes the kernel and waits for the `0x99` ready
+   response before starting kernel UDS operations.
 4. Read the full shadow block using an uncompressed UDS upload. Extract the
    eight-byte serial boot password, display it, and persist both password and
    full shadow data in browser storage. Backup persistence failure stops the
@@ -753,7 +758,8 @@ Calls serialize per client. Closing waits for queued requests, and evicted IDs
 are reported without silently opening a replacement session mid-transfer.
 `UnlockECU()`, `EnableProgrammingMode()`, `WriteMemory(address, bytes)`, and
 `ExecuteMemory(address)` are positional conveniences for the ECU methods.
-`FlashBlock({blockId, address, data})` uploads a complete binary block and lets
+`LoadStockKernel({address, data})` uploads and starts the complete stock kernel
+in one HTTP operation. `FlashBlock({blockId, address, data})` uploads a complete binary block and lets
 WiCAN perform the erase/download/transfer/finish loop in one HTTP operation.
 
 Successful read payloads can also be requested as raw HTTP response bodies:
@@ -815,8 +821,9 @@ endpoint during the stream.
 
 At STmin=0 the driver fills a 32-frame TX queue and waits for TX-idle only at
 ISO-TP flow-control boundaries or the message end. This removes the previous
-one-RTOS-tick drain after **every CAN frame** in kernel UDS transfers. Stock
-ECU RAM loading uses its separate conservative pacing floor. Nonzero STmin still waits for
+one-RTOS-tick drain after **every CAN frame** in kernel UDS transfers and the
+dedicated stock kernel upload. Generic ECU API calls retain the conservative
+pacing floor. Nonzero STmin still waits for
 physical completion before the required separation time. The device honors
 flow-control block size and waits, preserving the target's transport limits.
 Actual bus utilization depends on the ECU's queue capacity, compression ratio,
