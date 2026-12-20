@@ -72,7 +72,7 @@ the raw kernel binary for that ECU to
 
 ECUService provides the E92 assembly sources and generated payloads. To rebuild
 them, run `python3 scripts/build_e92_tiny_sbl.py` from the ECUService checkout,
-then update WiCAN's ECUService pin to the resulting commit.
+then publish the resulting commit to ECUService's main branch.
 
 ## Read firmware
 
@@ -225,14 +225,13 @@ Bitrate/mode changes use the same last-setting-wins behavior as the other client
 
 ## Build
 
-CMake FetchContent pins ECUService and downloads it into
+CMake FetchContent tracks ECUService’s upstream `main` branch and downloads it into
 `build/_deps/ecuservice-src` with the default build directory.
 
 Requires ESP-IDF **5.5.x** (validated with 5.5.2), CMake **3.30+**, Python 3,
 Ninja, Git, and **Node.js 22+ / npm**. The web build downloads the latest kernel releases for kernels without local
-path overrides. ECUService and
-EmbeddedIOServices are fetched from GitHub using CMake FetchContent at pinned
-commits; no sibling project is required.
+path overrides. ECUService is fetched from GitHub’s `main` branch and
+EmbeddedIOServices is fetched at a pinned commit; no sibling project is required.
 
 ```sh
 git submodule update --init --recursive
@@ -285,8 +284,8 @@ announcement during `EnableProgrammingMode` and skips the RAM upload.
 The browser also probes again after the transition to catch a kernel
 whose announcement arrived outside that request.
 
-WiCAN uses `UDS::ProbeKernel()` from ECUService. For a local build before
-that library update is published, configure with
+WiCAN uses `UDS::ProbeKernel()` from ECUService. To test local ECUService
+changes, configure with
 `-DFETCHCONTENT_SOURCE_DIR_ECUSERVICE=/path/to/ECUService`.
 
 ## Wi-Fi settings and files

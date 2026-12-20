@@ -1,7 +1,7 @@
 # Third-party sources
 
-- ECUService: https://github.com/FL0WL0W/ECUService at
-  `5e25bdcad46dbc21d9270b985d2b3f52711f9dd0`, GPL-3.0, fetched by CMake.
+- ECUService: https://github.com/FL0WL0W/ECUService on
+  `main`, GPL-3.0, fetched by CMake.
 - EmbeddedIOServices: https://github.com/FL0WL0W/EmbeddedIOServices at
   `945985f4d9c9a3eb56b349b72c8862256bbdfc4c`, GPL-3.0, fetched by CMake.
 - ECUService also fetches sha-2 and tiny-AES-c at its own pinned revisions.

@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.30)
 project(flasher_tests LANGUAGES C CXX)
 enable_testing()
-# First run idf.py build; reuse its pinned sources, with no second network fetch.
+# First run idf.py build; reuse its fetched sources, with no second network fetch.
 set(DEPS "${CMAKE_CURRENT_LIST_DIR}/../build/_deps")
 if(NOT EXISTS "${DEPS}/ecuservice-src/CMakeLists.txt")
-    message(FATAL_ERROR "Run idf.py build first (pinned dependencies required)")
+    message(FATAL_ERROR "Run idf.py build first (fetched dependencies required)")
 endif()
 add_subdirectory(${DEPS}/embeddedioservices-src embeddedioservices)
 add_subdirectory(${DEPS}/ecuservice-src ecuservice)
