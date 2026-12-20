@@ -650,9 +650,10 @@ curl --fail-with-body -sS -X POST "$BASE/api/close" \
 ## Browser application
 
 Developer-console override: set `window.forceWriteEntire = true` before starting
-a flash to rewrite every firmware sector, including sectors whose hashes match.
-This applies to E38, E78, E92, and GPEC2A, retains descending sector order, shadow backups
-where applicable, and final hash verification. There is no GUI control. The
+a flash to rewrite every firmware sector using the WiCAN profile geometry. This
+skips the initial and final flash hash requests. Writes still run in descending
+sector order, with shadow backups where applicable. When the bootloader's
+resident kernel protects its own blocks, use BAM recovery for a full rewrite. There is no GUI control. The
 flag defaults to `false` on every page load and is never saved to browser storage;
 set it to `false` or refresh the page to restore changed-sector-only flashing.
 

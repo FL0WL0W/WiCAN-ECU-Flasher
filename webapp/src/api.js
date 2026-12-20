@@ -11,7 +11,7 @@ export const UDS_METHODS = [
     'DynamicallyDefineDataIdentifier', 'TesterPresent', 'AccessTimingParameter',
     'SecuredDataTransmission', 'ControlDTCSetting', 'ResponseOnEvent', 'LinkControl',
     'WriteDataByIdentifier', 'InputOutputControlByIdentifier', 'RoutineControl',
-    'GetFlashBlockMap', 'QueueEraseFlashBlock', 'RequestDownload', 'RequestUpload',
+    'GetFlashBlockMap', 'GetFlashLayout', 'QueueEraseFlashBlock', 'RequestDownload', 'RequestUpload',
     'TransferData', 'RequestTransferExit', 'RequestFileTransfer', 'WriteMemoryByAddress',
     'UsesLZ4Compression', 'MaximumBlockLength'
 ]
@@ -131,7 +131,7 @@ export default class WiCANAPI {
             if (!this.instanceId) throw new Error('Session is unavailable; create a new WiCANAPI instance')
             try {
                 const path = `/api/instances/${encodeURIComponent(this.instanceId)}/${family}/${method}`
-                const responseField = family === 'uds' && !['GetFlashBlockMap', 'UsesLZ4Compression', 'MaximumBlockLength'].includes(method)
+                const responseField = family === 'uds' && !['GetFlashBlockMap', 'GetFlashLayout', 'UsesLZ4Compression', 'MaximumBlockLength'].includes(method)
                     ? 'payload' : family === 'ecu' && method === 'ReadMemory' ? 'data' : null
                 if ((family === 'ecu' && method === 'WriteMemory' || family === 'uds' && method === 'TransferData') && params.data != null) {
                     const data = binaryBytes(params.data)

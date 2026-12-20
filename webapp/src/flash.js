@@ -110,7 +110,7 @@ export async function backupShadow(api, profile, { storage, onBackup = () => {},
     return backup
 }
 
-export function validateBlockMap(blocks, profile) {
+export function validateBlockMap(blocks, profile, requireHash = true) {
     if (!Array.isArray(blocks) || !blocks.length) throw new Error('Empty flash block map')
     const sorted = [...blocks].sort((a, b) => a.address - b.address)
     let end = 0
@@ -118,7 +118,7 @@ export function validateBlockMap(blocks, profile) {
     for (const b of sorted) {
         if (!Number.isInteger(b.id) || b.id < 0 || b.id > 255 || ids.has(b.id) || !Number.isInteger(b.address) ||
             !Number.isInteger(b.length) || b.address !== end || b.length <= 0 || b.length % 8 ||
-            b.address + b.length > profile.imageSize || !/^[0-9a-f]{64}$/i.test(b.sha256 ?? ''))
+            b.address + b.length > profile.imageSize || (requireHash && !/^[0-9a-f]{64}$/i.test(b.sha256 ?? '')))
             throw new Error('Flash block map does not match the selected ECU image')
         ids.add(b.id); end += b.length
     }
@@ -213,11 +213,14 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
             report('Reading and saving shadow block', 0.14)
             backup = await backupShadow(api, profile, { storage, onBackup })
         }
-        report('Reading flash block hashes', 0.17)
-        const { blocks } = await api.uds.GetFlashBlockMap()
-        const plan = planFlash(image, blocks, profile)
+        const force = forceWriteEntire === true
+        report(force ? 'Loading flash layout from WiCAN' : 'Reading flash block hashes', 0.17)
+        const plan = force
+            ? validateBlockMap((await api.uds.GetFlashLayout()).blocks, profile, false)
+                .map(block => ({ block, data: image.subarray(block.address, block.address + block.length), changed: true }))
+            : planFlash(image, (await api.uds.GetFlashBlockMap()).blocks, profile)
         // Keep the bootloader/entry blocks until last for full-image programming.
-        const writes = plan.filter(b => forceWriteEntire === true || b.changed)
+        const writes = plan.filter(b => b.changed)
             .sort((a, b) => b.block.address - a.block.address)
         for (let i = 0; i < writes.length; ++i) {
             const { block, data } = writes[i]
@@ -231,14 +234,18 @@ export async function flashFirmware({ type, image, kernelMetadata, fetchImpl = g
             report(`Block ${block.id} complete · ${result.transfers} transfers · ${Math.round(result.durationMs)} ms`,
                 0.2 + 0.7 * (i + 1) / writes.length)
         }
-        report('Verifying firmware hashes', 0.92)
-        const verified = validateBlockMap((await api.uds.GetFlashBlockMap()).blocks, profile)
-        for (const expected of plan) {
-            const actual = verified.find(b => b.id === expected.block.id)
-            if (!actual || actual.address !== expected.block.address || actual.length !== expected.block.length || actual.sha256.toLowerCase() !== verificationHash(expected.data, expected.block, profile))
-                throw new Error(`Verification failed for block ${expected.block.id}`)
+        if (force) {
+            report('Flash complete. Hash verification skipped. Power-cycle the ECU to start the firmware.', 1)
+        } else {
+            report('Verifying firmware hashes', 0.92)
+            const verified = validateBlockMap((await api.uds.GetFlashBlockMap()).blocks, profile)
+            for (const expected of plan) {
+                const actual = verified.find(b => b.id === expected.block.id)
+                if (!actual || actual.address !== expected.block.address || actual.length !== expected.block.length || actual.sha256.toLowerCase() !== verificationHash(expected.data, expected.block, profile))
+                    throw new Error(`Verification failed for block ${expected.block.id}`)
+            }
+            report(writes.length ? 'Flash verified. Power-cycle the ECU to start the firmware.' : 'Firmware already matches. Power-cycle the ECU to start it.', 1)
         }
-        report(writes.length ? 'Flash verified. Power-cycle the ECU to start the firmware.' : 'Firmware already matches. Power-cycle the ECU to start it.', 1)
         return { writtenBlocks: writes.length, skippedBlocks: plan.length - writes.length, backup }
     } catch (error) { failure = error; throw error }
     finally {

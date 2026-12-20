@@ -207,10 +207,11 @@ async function run(recovery = false, recoveryOptions = {}) {
     el('status').classList.remove('error'); el('phase').textContent = 'Flashing'
     try {
         const image = new Uint8Array(await file.arrayBuffer())
+        const forceWriteEntire = window.forceWriteEntire === true
         const result = await flashFirmware({ type, image, kernelMetadata: kernels[type], onProgress: progress, onBackup: showBackup,
-            forceWriteEntire: window.forceWriteEntire === true,
+            forceWriteEntire,
             ...recoveryOptions, ...(recovery ? { recoveryBackup: backup } : {}) })
-        el('phase').textContent = 'Verified'
+        el('phase').textContent = forceWriteEntire ? 'Complete' : 'Verified'
         el('backup-state').textContent = result.backup ? 'Saved' : 'Not applicable'
         el('status').textContent += ` ${result.writtenBlocks} blocks written, ${result.skippedBlocks} unchanged.`
     } catch (error) {

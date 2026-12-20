@@ -170,6 +170,20 @@ int main() {
     auto call=[&](const std::string&id,const std::string &method,const std::string &data="{}") {
         return request("/api/instances/"+id+"/"+method,data);
     };
+    {
+        fake::onTransmit = [](const twai_message_t &) { assert(false && "flash layout must not send CAN"); };
+        const auto result = call(first, "uds/GetFlashLayout");
+        assert(result.status == "200 OK");
+        auto parsed = response(result);
+        auto *blocks = cJSON_GetObjectItem(parsed.get(), "blocks");
+        assert(cJSON_GetArraySize(blocks) == 28);
+        const auto *block = cJSON_GetArrayItem(blocks, 1);
+        assert(cJSON_GetObjectItem(block, "id")->valueint == 1);
+        assert(cJSON_GetObjectItem(block, "address")->valueint == 0x4000);
+        assert(cJSON_GetObjectItem(block, "length")->valueint == 0xC000);
+        assert(!cJSON_HasObjectItem(block, "sha256"));
+        fake::onTransmit = {};
+    }
     auto r=call(first,"uds/TesterPresent");
     assert(r.status=="200 OK" && fake::rate==500000);
     auto installs=fake::installs;

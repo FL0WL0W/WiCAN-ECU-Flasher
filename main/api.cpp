@@ -468,6 +468,50 @@ UDSResponse callUDS(Instance &s, const std::string &method, const Args &a, cJSON
     if (method == "RequestTransferExit") return uds.RequestTransferExit(a.bytes("parameters", false));
     if (method == "RequestFileTransfer") return uds.RequestFileTransfer(a.u8("modeOfOperation"), a.bytes("parameters"));
     if (method == "WriteMemoryByAddress") return uds.WriteMemoryByAddress(a.u64("address"), a.bytes("data"), a.u8("addressLength", 4, false), a.u8("sizeLength", 4, false));
+    if (method == "GetFlashLayout") {
+        // Main-array erase block IDs and lengths from the MPC kernels' flash drivers.
+        s.flashBlocks.clear();
+        uint32_t address = 0;
+        auto append = [&](unsigned count, uint32_t length) {
+            while (count-- != 0) {
+                UDSFlashBlock block{};
+                block.id = static_cast<uint8_t>(s.flashBlocks.size());
+                block.address = address;
+                block.length = length;
+                s.flashBlocks.push_back(block);
+                address += length;
+            }
+        };
+        if (s.type == "E38" || s.type == "E67") {
+            append(8, 0x2000);
+            append(30, 0x10000);
+            append(8, 0x2000);
+        } else if (s.type == "E39" || s.type == "E78") {
+            append(1, 0x4000);
+            append(2, 0xC000);
+            append(1, 0x4000);
+            append(2, 0x10000);
+            append(22, 0x20000);
+        } else if (s.type == "E92" || s.type == "GPEC2A") {
+            append(8, 0x4000);
+            append(2, 0x10000);
+            append(2, 0x20000);
+            append(2, 0x40000);
+            append(6, 0x80000);
+        } else {
+            bad("flash layout requires a supported ECU profile");
+        }
+
+        auto *array = cJSON_AddArrayToObject(out, "blocks");
+        for (const auto &block : s.flashBlocks) {
+            auto item = object();
+            cJSON_AddNumberToObject(item.get(), "id", block.id);
+            cJSON_AddNumberToObject(item.get(), "address", block.address);
+            cJSON_AddNumberToObject(item.get(), "length", block.length);
+            cJSON_AddItemToArray(array, item.release());
+        }
+        return {};
+    }
     if (method == "GetFlashBlockMap") {
         std::vector<UDSFlashBlock> blocks;
         auto result = uds.GetFlashBlockMap(blocks);
