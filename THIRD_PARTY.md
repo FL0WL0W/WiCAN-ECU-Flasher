@@ -17,8 +17,8 @@
   https://github.com/meatpiHQ/wican-fw/blob/main/main/hw_config.h .
 - JavascriptUI: https://github.com/FL0WL0W/JavascriptUI at
   `ea21a32476b09b575b16585b6c560f9dc85942c2`, GPL-3.0, retained as a Git
-  submodule in `webapp/vendor/JavascriptUI`.
-- `webapp/build/ReleaseAssetPlugin.cjs` is copied from EFIGenieEditor
+  submodule in `webapp/ECU-Flasher-GUI/vendor/JavascriptUI`.
+- `webapp/ECU-Flasher-GUI/build/ReleaseAssetPlugin.cjs` is copied from EFIGenieEditor
   (https://github.com/FL0WL0W/EFIGenieEditor). The gzip configuration follows
   that project's CompressionPlugin + Zopfli setup. npm dependency versions
   and integrity values are recorded in `webapp/package-lock.json`.

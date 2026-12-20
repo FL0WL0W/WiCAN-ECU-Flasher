@@ -124,7 +124,7 @@ Webpack downloads `Kernel-E38.bin` from the latest release of
 [KernelMPC561](https://github.com/FL0WL0W/KernelMPC561), verifies its size and
 SHA-256, and includes it in the shared kernel bundle.
 If the linked RAM layout changes, update the download metadata in
-`webapp/webpack.config.cjs` and the E38 RAM fields in `webapp/src/profiles.js`
+`webapp/ECU-Flasher-GUI/webpack.config.cjs` and the E38 RAM fields in `webapp/ECU-Flasher-GUI/src/profiles.js`
 together. The client rejects a manifest whose memory layout disagrees with the
 selected E38 profile before opening a CAN session.
 
@@ -721,7 +721,7 @@ JavaScript so it works on WiCAN's plain HTTP origin without requiring `crypto.su
 
 ### JavaScript API client
 
-`webapp/src/api.js` exports `WiCANAPI` (also available as `window.WiCANAPI` in
+`webapp/src/platform.js` provides the shared HTTP ECU API as `WiCANAPI` (also available as `window.WiCANAPI` in
 the application). Construction opens one session; await `ready` to use it:
 
 ```js
@@ -825,6 +825,7 @@ flow-control settings and WiFi delivery; no unmeasured saturation rate is claime
 ### Web development and packaging
 
 ```sh
+git submodule update --init --recursive
 npm --prefix webapp ci
 npm --prefix webapp run build
 npm --prefix webapp test
@@ -836,7 +837,7 @@ WICAN_URL=http://192.168.80.1 npm --prefix webapp run dev
 ```
 
 `webpack.config.cjs` follows EFIGenieEditor's `ReleaseAssetPlugin.cjs`,
-MiniCssExtractPlugin, Terser, and Zopfli compression setup. `webapp/dist` holds
+MiniCssExtractPlugin, Terser, and Zopfli compression setup. The shared GUI lives in the [ECU-Flasher-GUI repository](https://github.com/FL0WL0W/ECU-Flasher-GUI), included at `webapp/ECU-Flasher-GUI`. WiCAN supplies its HTTP API origin, device settings, and branding through `webapp/src/platform.js` and `webapp/webpack.config.cjs`. Its build excludes the standalone Web Serial transport and WebAssembly assets. `webapp/dist` holds
 plain build artifacts for development; `webapp/distGZ` contains a `.gz`
 counterpart for **every** artifact, including the shared kernel bundle.
 The production Flasher folder contains the gzip files; EFIGenie assets may be plain or compressed. Browsers decompress them

@@ -1,3 +1,3 @@
-[submodule "webapp/vendor/JavascriptUI"]
-	path = webapp/vendor/JavascriptUI
-	url = https://github.com/FL0WL0W/JavascriptUI.git
+[submodule "webapp/ECU-Flasher-GUI"]
+	path = webapp/ECU-Flasher-GUI
+	url = https://github.com/FL0WL0W/ECU-Flasher-GUI.git

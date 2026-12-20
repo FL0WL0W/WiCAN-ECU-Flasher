@@ -1,3 +1,5 @@
+import WiCANDeviceAPI, { uploadURL } from './device-api.js'
+export { uploadURL }
 function ipv4(text) {
     if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(text)) throw new Error('Enter a valid IPv4 address.')
     const octets = text.split('.').map(Number)
@@ -36,22 +38,11 @@ export function wifiPayload(form, saved) {
     if (form.stationInterfaces) result.stationInterfaces = interfacePayload(form.stationInterfaces)
     return result
 }
-export function uploadURL(path) {
-    const parts = path.replace(/^\//, '').split('/')
-    if (parts.some(part => !part || part === '.' || part === '..') || path.includes('\\')) throw new Error('Enter a file path without . or .. components.')
-    return '/upload/' + parts.map(encodeURIComponent).join('/')
-}
-export function initDeviceSettings(document, isBusy = () => false) {
+export function initDeviceSettings(document, isBusy = () => false, api = new WiCANDeviceAPI()) {
     const el = id => document.getElementById(id)
     const panel = el('device-settings')
     let saved = null
     const message = (id, text, error = false) => { el(id).textContent = text; el(id).classList.toggle('error', error) }
-    async function request(path, body) {
-        const response = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-        const result = await response.json()
-        if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`)
-        return result
-    }
     function mode() {
         const value = el('wifi-mode').value
         el('wifi-ap-fields').hidden = value === 'station'
@@ -77,7 +68,7 @@ export function initDeviceSettings(document, isBusy = () => false) {
         }
     }
     async function files() {
-        const result = await request('/api/files')
+        const result = await api.listFiles()
         el('device-files').replaceChildren(...result.files.map(file => {
             const row = document.createElement('li'), name = document.createElement('span'), size = document.createElement('span')
             name.textContent = file.path; size.textContent = `${file.size.toLocaleString()} B`; row.append(name, size); return row
@@ -86,7 +77,7 @@ export function initDeviceSettings(document, isBusy = () => false) {
     panel.addEventListener('toggle', async () => {
         if (!panel.open || saved) return
         try {
-            saved = await request('/api/wifi')
+            saved = await api.getWifiSettings()
             el('wifi-mode').value = saved.mode; el('ap-ssid').value = saved.apSsid; el('station-ssid').value = saved.stationSsid
             el('ap-open').checked = !saved.apPasswordSet; el('station-open').checked = !saved.stationPasswordSet
             el('ap-password').disabled = el('ap-open').checked; el('station-password').disabled = el('station-open').checked
@@ -104,7 +95,7 @@ export function initDeviceSettings(document, isBusy = () => false) {
     for (const key of ['flasher', 'efigenie']) el(`${key}-ip-mode`).addEventListener('change', interfaceMode)
     el('station-gateway-owner').addEventListener('change', interfaceMode)
     el('network-status-refresh').addEventListener('click', async () => {
-        try { status(await request('/api/wifi')) } catch (error) { message('wifi-status', error.message, true) }
+        try { status(await api.getWifiSettings()) } catch (error) { message('wifi-status', error.message, true) }
     })
     for (const name of ['ap', 'station']) el(`${name}-open`).addEventListener('change', () => { el(`${name}-password`).disabled = el(`${name}-open`).checked })
     el('wifi-form').addEventListener('submit', async event => {
@@ -119,7 +110,7 @@ export function initDeviceSettings(document, isBusy = () => false) {
                     mode: el(`${key}-ip-mode`).value, ipAddress: el(`${key}-ip-address`).value.trim(), subnetMask: el(`${key}-ip-mask`).value.trim(),
                     gateway: el(`${key}-ip-gateway`).value.trim(), dns: el(`${key}-ip-dns`).value.trim(), defaultGateway: el('station-gateway-owner').value === key
                 }])) }, saved)
-            await request('/api/wifi', data)
+            await api.saveWifiSettings(data)
             saved = { ...saved, ...data, apPasswordSet: !el('ap-open').checked, stationPasswordSet: !el('station-open').checked }
             el('ap-password').value = ''; el('station-password').value = ''
             message('wifi-status', 'Saved. Restart the device to apply these settings.')
@@ -127,7 +118,7 @@ export function initDeviceSettings(document, isBusy = () => false) {
     })
     el('device-restart').addEventListener('click', async () => {
         if (isBusy()) { message('wifi-status', 'Wait for the ECU operation to finish.', true); return }
-        try { await request('/api/restart', {}); message('wifi-status', 'Restarting. Reconnect using the configured Wi-Fi mode.') }
+        try { await api.restart(); message('wifi-status', 'Restarting. Reconnect using the configured Wi-Fi mode.') }
         catch (error) { message('wifi-status', error.message, true) }
     })
     el('asset-file').addEventListener('change', () => { const file = el('asset-file').files[0]; if (file) el('asset-path').value = file.name })
@@ -140,9 +131,7 @@ export function initDeviceSettings(document, isBusy = () => false) {
             if (!file) throw new Error('Select a file to upload.')
             if (!file.size || file.size > 0x100000) throw new Error('Choose a nonempty file up to 1 MiB.')
             message('asset-status', `Uploading ${file.name}…`)
-            const response = await fetch(uploadURL(el('asset-path').value), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file })
-            const result = await response.json()
-            if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`)
+            const result = await api.upload(el('asset-path').value, file)
             message('asset-status', `Uploaded ${result.bytes.toLocaleString()} bytes.`); await files()
         } catch (error) { message('asset-status', error.message, true) }
         finally { button.disabled = false }

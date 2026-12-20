@@ -1,79 +1,13 @@
 const path = require('node:path')
 const fs = require('node:fs')
-const webpack = require('webpack')
-const HtmlWebpackPlugin = require('html-webpack-plugin')
-const MiniCssExtractPlugin = require('mini-css-extract-plugin')
-const CompressionPlugin = require('compression-webpack-plugin')
-const TerserPlugin = require('terser-webpack-plugin')
-const zopfli = require('@gfx/zopfli')
-const ReleaseAssetPlugin = require('./build/ReleaseAssetPlugin.cjs')
+const shared = require('./ECU-Flasher-GUI/webpack.config.cjs')
 
-module.exports = async (env, argv) => {
-    const mpc561Repo = 'https://github.com/FL0WL0W/KernelMPC561'
-    const mpc5674fRepo = 'https://github.com/FL0WL0W/KernelMPC5674F'
-    const mpc5566Repo = 'https://github.com/FL0WL0W/KernelMPC5566'
-    const loadKernel = (pathVariable, repo, options) => {
-        const file = process.env[pathVariable]
-        return file ? ReleaseAssetPlugin.fromFile(file, options) : ReleaseAssetPlugin.download(repo, options)
-    }
-    // Keep the two MPC5674F variants adjacent, followed by the MPC5566 image.
-    const kernels = await Promise.all([
-        loadKernel('GPEC2A_KERNEL_PATH', mpc5674fRepo, {
-            assetName: 'Kernel-GPEC2A.bin', define: 'GPEC2A_KERNEL', maxSize: 0x10000,
-            metadata: { loadAddress: 0x40010000, entryAddress: 0x40010000, initializesRamEcc: true }
-        }),
-        loadKernel('E92_KERNEL_PATH', mpc5674fRepo, {
-            assetName: 'Kernel-E92.bin', define: 'E92_KERNEL', maxSize: 0x20000,
-            metadata: { loadAddress: 0x40010000, entryAddress: 0x40010000, initializesRamEcc: true }
-        }),
-        loadKernel('E78_KERNEL_PATH', mpc5566Repo, {
-            assetName: 'Kernel-E78.bin', define: 'E78_KERNEL', maxSize: 0xC000,
-            metadata: { loadAddress: 0x40014000, entryAddress: 0x40014000, initializesRamEcc: true }
-        }),
-        loadKernel('E38_KERNEL_PATH', mpc561Repo, {
-            assetName: 'Kernel-E38.bin', define: 'MPC561_KERNEL', maxSize: 0x20000,
-            metadata: { loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000, readOnly: false }
-        }),
-        loadKernel('E67_KERNEL_PATH', mpc561Repo, {
-            assetName: 'Kernel-E67.bin', define: 'E67_KERNEL', maxSize: 0x20000,
-            metadata: { loadAddress: 0x240000, entryAddress: 0x240000, ramSize: 0x20000, readOnly: false }
-        }),
-        loadKernel('E39_KERNEL_PATH', mpc5566Repo, {
-            assetName: 'Kernel-E39.bin', define: 'E39_KERNEL', maxSize: 0x10000,
-            metadata: { loadAddress: 0x40008000, entryAddress: 0x40008000, initializesRamEcc: true }
-        })
-    ])
-    return {
-        entry: path.resolve(__dirname, 'src/index.js'),
-        output: { path: path.resolve(__dirname, 'dist'), filename: 'app.js', clean: true },
-        devtool: false,
-        optimization: {
-            minimize: argv.mode === 'production',
-            minimizer: [new TerserPlugin({ extractComments: false, terserOptions: { keep_classnames: true } })]
-        },
-        module: { rules: [
-            { test: /vendor[\\/]JavascriptUI[\\/].*\.js$/, resolve: { fullySpecified: false } },
-            { test: /\.css$/, use: [MiniCssExtractPlugin.loader, 'css-loader'] }
-        ] },
-        plugins: [
-            new ReleaseAssetPlugin(kernels),
-            new MiniCssExtractPlugin({ filename: 'app.css' }),
-            new HtmlWebpackPlugin({ template: path.resolve(__dirname, 'src/index.html'), title: 'WiCAN ECU Flasher' }),
-            ...(argv.mode === 'production' ? [
-                { apply(compiler) {
-                    compiler.hooks.beforeRun.tap('CleanGzipOutput', () => fs.rmSync(path.resolve(__dirname, 'distGZ'), { recursive: true, force: true }))
-                } },
-                new CompressionPlugin({
-                    filename: '../distGZ/[path][base].gz',
-                    algorithm(input, options, callback) { return zopfli.gzip(input, options, callback) },
-                    compressionOptions: { numiterations: 15 },
-                    test: /./, threshold: 0, minRatio: Infinity
-                })
-            ] : [])
-        ],
-        devServer: {
-            port: 3000, host: '127.0.0.1', hot: true, compress: true,
-            proxy: [{ context: ['/api', '/command'], target: process.env.WICAN_URL || 'http://192.168.80.1' }]
-        }
-    }
-}
+module.exports = (env, argv) => shared(env, argv, {
+    entry: path.resolve(__dirname, 'src/platform.js'),
+    outputRoot: __dirname,
+    title: 'WiCAN ECU Flasher',
+    brand: 'WiCAN',
+    brandMark: 'W',
+    html: fs.readFileSync(path.resolve(__dirname, 'src/device-settings.html'), 'utf8'),
+    proxy: [{ context: ['/api', '/command', '/upload'], target: process.env.WICAN_URL || 'http://192.168.80.1' }]
+})
